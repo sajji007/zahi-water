@@ -38,6 +38,12 @@ jobs:
           echo "name=$(node -p "require('./package.json').version")" >> $GITHUB_OUTPUT
           echo "code=$GITHUB_RUN_NUMBER" >> $GITHUB_OUTPUT
 
+      - name: Keep the same debug key between builds (so updates install over the old app)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: zahi-debug-keystore-v1
+
       - name: Prepare signing key
         env:
           KEYSTORE_B64: ${{ secrets.ZAHI_KEYSTORE_B64 }}
