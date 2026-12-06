@@ -2804,10 +2804,16 @@
         if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('Internet unavailable. Cloud Mode remains ON but Firebase cannot connect yet.');
 
         const { appModule, firestoreModule, runtime, sdkVersion } = await loadFirebaseModules();
-        const { getFirestore, enableIndexedDbPersistence } = firestoreModule;
+        const { getFirestore, initializeFirestore, enableIndexedDbPersistence } = firestoreModule;
         const app = zahiCloud.app();
         if (!zahiCloud.auth().currentUser) throw new Error('Cloud sync ke liye email se login zaroori hai.');
-        const db = getFirestore(app);
+        // Records can carry empty (undefined) fields; Firestore must skip them instead of refusing the whole save.
+        let db = window.__zahiFirestoreDb;
+        if (!db) {
+          try { db = initializeFirestore(app, { ignoreUndefinedProperties: true }); }
+          catch (error) { db = getFirestore(app); }
+          window.__zahiFirestoreDb = db;
+        }
         if (enableIndexedDbPersistence && !window.__muFirestorePersistenceAttempted) {
           window.__muFirestorePersistenceAttempted = true;
           try {
