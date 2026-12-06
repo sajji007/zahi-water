@@ -1,5 +1,8 @@
 apply plugin: 'com.android.application'
 
+def zahiVersionCode = Integer.parseInt(System.getenv('ZAHI_VERSION_CODE') ?: '1')
+def zahiVersionName = System.getenv('ZAHI_VERSION_NAME') ?: '1.0'
+
 android {
     namespace "pk.zahi.water"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,8 +10,8 @@ android {
         applicationId "pk.zahi.water"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode (System.getenv("ZAHI_VERSION_CODE") ?: "1").toInteger()
-        versionName (System.getenv("ZAHI_VERSION_NAME") ?: "1.0")
+        versionCode zahiVersionCode
+        versionName zahiVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
