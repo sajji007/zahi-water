@@ -6171,7 +6171,10 @@
           if (result.createdMaster) setTimeout(() => connectFirebaseAndSync(false), 1500);
         } catch (error) {
           setLoginBusy('');
-          setLoginError(zahiCloud.authErrorText(error));
+          const code = String(error?.code || '');
+          if (mode === 'login' && (code.includes('invalid-credential') || code.includes('user-not-found') || code.includes('invalid-login'))) {
+            setLoginError('Yeh email/password nahi mila. Agar is email se pehli dafa aa rahe hain to neeche "Naya account banayein" dabayein — password naya rakhein (Gmail wala password nahi).');
+          } else setLoginError(zahiCloud.authErrorText(error));
         }
       };
       const handlePasswordResetEmail = async (email) => {
@@ -8138,6 +8141,7 @@
                     <h2 className="text-2xl font-black text-slate-800 mt-3">{loginMode === 'create' ? 'Master Admin account banayein' : 'Khush aamdeed 👋'}</h2>
                     <p className="text-sm text-slate-500 mt-1">{loginMode === 'create' ? 'Pehli dafa: aap ka email is plant ka Master Admin banega. Doosre users aap khud Staff & Permissions se banayenge.' : 'Apne email aur password se login karein.'}</p>
                     {loginError && <div className="bg-red-50 text-red-600 text-xs p-3 rounded-lg border border-red-200 mt-4 font-semibold">{loginError}</div>}
+                    {loginMode !== 'create' && loginError && loginError.includes('Naya account') && <button type="button" onClick={()=>{setLoginMode('create');setLoginError('');}} className="w-full mt-3 bg-amber-50 border border-amber-300 text-amber-800 font-black py-2.5 rounded-xl text-sm"><i className="fa-solid fa-user-plus mr-2"></i>Naya account banayein</button>}
                     <form className="space-y-3 mt-5" onSubmit={e => handleEmailLogin(e, loginMode === 'create' ? 'create' : 'login')}>
                       {loginMode === 'create' && <input value={setupForm.plant} onChange={e=>setSetupForm(f=>({...f,plant:e.target.value}))} placeholder="Plant ka naam (e.g. Neer Drinking Water)" className={inputCls} />}
                       <div className="relative"><i className="fa-solid fa-envelope absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"></i><input type="email" inputMode="email" autoComplete="username" value={loginUser} onChange={e=>setLoginUser(e.target.value)} placeholder="Email" className={`${inputCls} pl-11`} required autoFocus /></div>
