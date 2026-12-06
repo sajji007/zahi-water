@@ -6169,7 +6169,15 @@
           setLoginBusy('Data sync ho raha hai…');
           cloudRuntimeRef.current.lastError = '';
           cloudRuntimeRef.current.nextReconnectAt = 0;
-          const synced = await connectFirebaseAndSync(false);
+          // Another part of the app may already be connecting (it starts the moment Firebase signs in): wait for it.
+          await new Promise(r => setTimeout(r, 300));
+          for (let i = 0; i < 90 && cloudRuntimeRef.current.isConnecting; i += 1) await new Promise(r => setTimeout(r, 500));
+          let synced = Boolean(cloudRuntimeRef.current.bootstrapDone && cloudRuntimeRef.current.db);
+          if (!synced) synced = await connectFirebaseAndSync(false);
+          if (!synced && !cloudRuntimeRef.current.lastError) {
+            for (let i = 0; i < 90 && cloudRuntimeRef.current.isConnecting; i += 1) await new Promise(r => setTimeout(r, 500));
+            synced = Boolean(cloudRuntimeRef.current.bootstrapDone && cloudRuntimeRef.current.db);
+          }
           const knownMembers = safeReadArray('neer_staff', []);
           const masterKnown = knownMembers.some(item => item && item.master === true && item.deleted !== true);
           if (!synced && !masterKnown) {
