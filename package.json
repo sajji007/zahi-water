@@ -1,0 +1,59 @@
+{
+  "name": "zahi-water-management",
+  "version": "1.3.0",
+  "description": "Zahi Water Management - offline water plant software for Windows",
+  "main": "main.cjs",
+  "author": "Zahi Apps",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build:app": "node scripts/build-app.cjs",
+    "desktop": "npm run build:app && electron .",
+    "build:windows": "npm run build:app && electron-builder --win nsis portable"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.26.0",
+    "@babel/preset-react": "^7.26.0",
+    "@capacitor/cli": "^7.6.11",
+    "electron": "42.4.1",
+    "electron-builder": "26.15.3"
+  },
+  "build": {
+    "appId": "pk.zahi.watermanagement",
+    "productName": "Zahi Water Management",
+    "copyright": "Zahi Apps",
+    "asar": true,
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "app/**/*",
+      "build/icon.png"
+    ],
+    "directories": {
+      "output": "dist-windows",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Zahi Water Management",
+      "artifactName": "Zahi-Water-Management-Setup-V${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Zahi-Water-Management-Portable-V${version}.${ext}"
+    }
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/core": "^7.6.11"
+  }
+}

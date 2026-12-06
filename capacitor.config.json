@@ -1,0 +1,7 @@
+{
+  "appId": "pk.zahi.water",
+  "appName": "Zahi Water",
+  "webDir": "app",
+  "server": { "androidScheme": "https" },
+  "android": { "allowMixedContent": false }
+}
