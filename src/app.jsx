@@ -2922,6 +2922,7 @@
           return true;
         } catch (error) {
           const detail = `${error?.code ? `${error.code}: ` : ''}${error?.message || String(error)}`;
+          cloudRuntimeRef.current.lastError = detail;
           console.error('Firebase online sync failed:', error);
           disconnectFirebaseRuntime('Cloud Mode ON - connection error');
           zahiStorage.setItem('neer_fb_pending_sync', 'true');
@@ -6155,14 +6156,29 @@
         const A = zahiCloud.bundle().authModule;
         try {
           setLoginBusy(mode === 'create' ? 'Account ban raha hai…' : 'Login ho raha hai…');
-          if (mode === 'create') await A.createUserWithEmailAndPassword(zahiCloud.auth(), email, loginPass);
-          else await A.signInWithEmailAndPassword(zahiCloud.auth(), email, loginPass);
+          if (mode === 'create') {
+            try { await A.createUserWithEmailAndPassword(zahiCloud.auth(), email, loginPass); }
+            catch (createError) {
+              // Account already exists (e.g. an earlier attempt stopped halfway): sign in with it instead.
+              if (!String(createError?.code || '').includes('email-already-in-use')) throw createError;
+              await A.signInWithEmailAndPassword(zahiCloud.auth(), email, loginPass);
+            }
+          } else await A.signInWithEmailAndPassword(zahiCloud.auth(), email, loginPass);
           zahiStorage.setItem('neer_fb_online', 'true');
           setIsCloudOnline(true);
           setLoginBusy('Data sync ho raha hai…');
+          cloudRuntimeRef.current.lastError = '';
+          cloudRuntimeRef.current.nextReconnectAt = 0;
           const synced = await connectFirebaseAndSync(false);
-          if (!synced && mode === 'create') { setLoginBusy(''); return setLoginError('Cloud se rabta nahi hua. Internet check karke dobara try karein.'); }
-          const result = zxResolveEmailMember(email, mode === 'create', setupForm.plant.trim());
+          const knownMembers = safeReadArray('neer_staff', []);
+          const masterKnown = knownMembers.some(item => item && item.master === true && item.deleted !== true);
+          if (!synced && !masterKnown) {
+            setLoginBusy('');
+            await A.signOut(zahiCloud.auth());
+            return setLoginError(`Login theek hai, lekin cloud data se rabta nahi hua: ${cloudRuntimeRef.current.lastError || 'internet check karein'}. Dobara Login dabayein.`);
+          }
+          // The very first verified user of a plant becomes its Master Admin (login or create).
+          const result = zxResolveEmailMember(email, synced, setupForm.plant.trim());
           if (result.error) { await A.signOut(zahiCloud.auth()); setLoginBusy(''); return setLoginError(result.error); }
           if (result.member.enabled === false) { await A.signOut(zahiCloud.auth()); setLoginBusy(''); return setLoginError('Yeh account band (disabled) hai. Admin se rabta karein.'); }
           setLoginBusy('');
