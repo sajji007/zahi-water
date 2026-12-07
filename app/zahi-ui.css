@@ -634,3 +634,47 @@ html[data-theme="dark"] .zx-rs-list, html[data-theme="dark"] .zx-cust-card { bac
   .zx-mhead { background: linear-gradient(135deg, #115e59, #0f766e) !important; }
   .zx-mtabs button.is-active { color: #0f766e !important; background: #ccfbf1 !important; }
 }
+
+/* ===== V1.4.1 route sheet cards (PC + phone) ===== */
+.zr-teal .zx-hero-main { background: linear-gradient(135deg, #115e59, #0f766e 55%, #14b8a6) !important; }
+.zr-teal .zx-chip.is-active { background: #0f766e !important; border-color: #0f766e !important; color: #fff !important; }
+.zr-teal .zx-seg button.is-active { color: #0f766e !important; }
+.zr-teal .zx-hero-title { font-size: 20px !important; }
+.zr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.zr-card { background: #fff; border: 1px solid #dcefec; border-radius: 16px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0; box-shadow: 0 6px 16px -14px rgba(15,42,42,.5); font-family: Inter, system-ui, sans-serif; color: #0f2a2a; }
+.zr-card.is-done { opacity: .62; background: #f8fdfc; }
+.zr-card.is-wait { border-color: #fcd34d; }
+.zr-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.zr-name { font-size: 15px; font-weight: 800; color: #0f2a2a; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; background: none; border: 0; padding: 0; cursor: pointer; }
+.zr-name:hover { color: #0f766e; text-decoration: underline; }
+.zr-qty { font-size: 12px; font-weight: 800; color: #0f766e; white-space: nowrap; }
+.zr-tag { font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 8px; white-space: nowrap; }
+.zr-tag.is-ok { background: #d1fae5; color: #047857; } .zr-tag.is-x { background: #f1f5f9; color: #64748b; } .zr-tag.is-wait { background: #fef3c7; color: #b45309; }
+.zr-meta { font-size: 11.5px; color: #4b6b69; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zr-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.zr-badges span { font-size: 10.5px; font-weight: 800; padding: 3px 7px; border-radius: 7px; background: #f1f5f9; color: #64748b; }
+.zr-badges .is-due { background: #fee2e2; color: #b91c1c; } .zr-badges .is-jar { background: #cffafe; color: #0e7490; } .zr-badges .is-pkg { background: #ede9fe; color: #6d28d9; }
+.zr-row { display: flex; gap: 6px; }
+.zr-select { flex: 1; min-width: 0; border: 1px solid #dcefec; border-radius: 10px; padding: 7px 8px; font-size: 12px; font-weight: 700; background: #fff; color: #0f2a2a; }
+.zr-select.is-rider { flex: 0 0 120px; color: #115e59; } .zr-select.is-warn { border-color: #fbbf24; background: #fffbeb; color: #92400e; }
+.zr-steps { display: flex; gap: 10px; align-items: flex-end; }
+.zr-steps > div > span { display: block; font-size: 10px; font-weight: 700; color: #4b6b69; margin-bottom: 2px; }
+.zr-step { display: inline-flex; align-items: center; background: #f0faf9; border-radius: 10px; }
+.zr-step button { width: 32px; height: 32px; border: 0; background: transparent; font-size: 18px; font-weight: 800; color: #0f766e; cursor: pointer; }
+.zr-step b { min-width: 22px; text-align: center; font-size: 15px; }
+.zr-amt { margin-left: auto; text-align: right; } .zr-amt b { font-size: 16px; font-weight: 800; color: #115e59; }
+.zr-pay { display: flex; gap: 5px; margin-top: 2px; }
+.zr-pay button { flex: 1; min-height: 38px; border: 0; border-radius: 10px; color: #fff; font: 800 12.5px Inter, system-ui, sans-serif; cursor: pointer; }
+.zr-pay .is-c { background: #059669; } .zr-pay .is-o { background: #0b6fa8; } .zr-pay .is-u { background: #d97706; } .zr-pay .is-p { background: #7c3aed; }
+.zr-pay .is-x { flex: 0 0 38px; background: #f1f5f9; color: #64748b; }
+.zr-pay button:hover { filter: brightness(1.07); } .zr-pay button:active { transform: scale(.97); }
+.zr-done { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: #4b6b69; font-weight: 600; }
+.zr-done span { flex: 1; min-width: 0; }
+.zr-done a, .zr-done button { width: 30px; height: 30px; border-radius: 9px; background: #f0faf9; color: #0f766e; border: 0; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.zr-done a { color: #059669; }
+.zr-btn { width: 100%; min-height: 38px; border: 0; border-radius: 10px; font: 800 12.5px Inter, system-ui, sans-serif; cursor: pointer; }
+.zr-btn.is-amber { background: #d97706; color: #fff; }
+.zr-dayclose { margin-top: 16px; width: 100%; max-width: 420px; min-height: 46px; border: 0; border-radius: 13px; background: #0f766e; color: #fff; font: 800 13.5px Inter, system-ui, sans-serif; cursor: pointer; }
+/* list view keeps fitting the screen */
+.zx-rs-list { overflow-x: auto; }
+@media (max-width: 1023px) { .zr-grid { grid-template-columns: 1fr; } .zr-pay button { min-height: 44px; } .zr-step button { width: 38px; height: 38px; } }

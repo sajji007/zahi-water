@@ -1514,6 +1514,7 @@
       const [pinBusy, setPinBusy] = useState(false);
       const [pinSetup, setPinSetup] = useState(null); // { member, first, value, stage }
       const [mRegTab, setMRegTab] = useState('roz');
+      const [routeLayout, setRouteLayout] = useState(() => { try { return window.zahiStorage.getItem('zahi_route_layout') || 'card'; } catch (e) { return 'card'; } });
       const [mRegDate, setMRegDate] = useState('');
       const [mCustFilter, setMCustFilter] = useState('all');
       const [mCustSearch, setMCustSearch] = useState('');
@@ -9880,9 +9881,9 @@
                 const canCancel = currentUser?.role !== 'Staff';
                 const statusBadge = (info) => info.status === 'Cancelled' ? ['Cancel', 'zx-status-off'] : info.paymentStatus === 'Received' ? ['Cash', 'zx-status-done'] : info.paymentStatus === 'Online' || info.paymentMethod === 'Online' ? ['Online', 'zx-status-done'] : ['Udhaar', 'zx-status-wait'];
                 return (
-                  <div className="zx-dash animate-fadeIn">
+                  <div className="zx-dash zr-teal animate-fadeIn">
                     <div className="zx-rs-top">
-                      <section className="zx-hero-main" style={{ padding:'20px 24px' }}>
+                      <section className="zx-hero-main" style={{ padding:'14px 20px' }}>
                         <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                           <div>
                             <p className="zx-hero-greet"><i className="fa-solid fa-route mr-1"></i>Daily Route Sheet</p>
@@ -9916,11 +9917,65 @@
                         <div className="zx-seg">
                           {[['pending', `Baqi (${pendingCount})`], ['done', `Ho gaye (${doneCount})`], ['all', 'Sab']].map(([key, label]) => <button type="button" key={key} onClick={() => setRouteView(key)} className={routeView === key ? 'is-active' : ''}>{label}</button>)}
                         </div>
-                        <button type="button" onClick={handleBulkRouteCheckin} className="bg-emerald-600 text-white font-black px-4 py-2.5 rounded-xl text-xs whitespace-nowrap" title="Jin par tick hai un sab ki Cash delivery confirm"><i className="fa-solid fa-check-double mr-1"></i>Tick wale Confirm</button>
+                        <div className="zx-seg">{[['card', 'fa-grip', 'Card'], ['list', 'fa-list', 'List']].map(([k, icon, label]) => <button type="button" key={k} title={`${label} view`} onClick={() => { setRouteLayout(k); zahiStorage.setItem('zahi_route_layout', k); }} className={routeLayout === k ? 'is-active' : ''}><i className={`fa-solid ${icon} mr-1`}></i>{label}</button>)}</div>
+                        {routeLayout === 'list' && <button type="button" onClick={handleBulkRouteCheckin} className="bg-emerald-600 text-white font-black px-4 py-2.5 rounded-xl text-xs whitespace-nowrap" title="Jin par tick hai un sab ki Cash delivery confirm"><i className="fa-solid fa-check-double mr-1"></i>Tick wale Confirm</button>}
                       </div>
                     </div>
 
-                    <div className="zx-rs-list mt-4">
+                    {routeLayout === 'card' && <div className="zr-grid mt-4">
+                      {list.map(cust => {
+                        const config = { productId:'prod-19l', qty:1, returnedEmpties:1, ...(checkinStates[cust.id] || {}) };
+                        const rate = zxRateFor(cust, config.productId);
+                        const pendingOrder = pendingOrdersMap[cust.id];
+                        const info = cust.processedInfo;
+                        const pkg = zxFeat('package') ? Number(cust.pkgBottles) || 0 : 0;
+                        const riderId = config.riderId || selectedRouteRiderId;
+                        const done = cust.isProcessed;
+                        const doneAmount = info ? (info.totalBill !== undefined ? Number(info.totalBill) || 0 : (Number(info.rate) || zxRateFor(cust, info.product)) * (Number(info.qty) || 0)) : 0;
+                        return (
+                          <div key={cust.id} className={`zr-card ${done ? 'is-done' : ''} ${pendingOrder ? 'is-wait' : ''}`}>
+                            <div className="zr-top">
+                              <button type="button" className="zr-name" onClick={() => zxOpenKhata(cust)} title="Khata kholein">{cust.name}</button>
+                              {done ? <span className={`zr-tag ${info?.status === 'Cancelled' ? 'is-x' : 'is-ok'}`}>{info?.status === 'Cancelled' ? 'Cancel' : `✓ ${zxRs(doneAmount)}`}</span> : pendingOrder ? <span className="zr-tag is-wait">Dispatch</span> : <span className="zr-qty">{config.qty} bottle</span>}
+                            </div>
+                            <div className="zr-meta">{[cust.area, cust.phone].filter(Boolean).join(' · ') || '—'}</div>
+                            <div className="zr-badges">
+                              <span className={Number(cust.creditBalance) > 0 ? 'is-due' : ''}>Udhaar {zxRs(Math.max(0, Number(cust.creditBalance) || 0))}</span>
+                              <span className={Number(cust.emptyGallons) > 0 ? 'is-jar' : ''}>{Number(cust.emptyGallons) || 0} khali</span>
+                              {pkg > 0 && <span className="is-pkg">Package {pkg}</span>}
+                              {zxFeat('schedule') && cust.schedule?.type && cust.schedule.type !== 'daily' && <span>{zxScheduleText(cust)}</span>}
+                            </div>
+                            {done && <div className="zr-done">
+                              <span>{info?.qty} × {products.find(p => p.id === info?.product)?.name || ''}{info?.riderName ? ` · ${info.riderName}` : ''}</span>
+                              <a href={getWhatsAppShareLink(cust, info)} onClick={e => { e.preventDefault(); zxOpenExternal(getWhatsAppShareLink(cust, info)); }} title="WhatsApp bill"><i className="fa-brands fa-whatsapp"></i></a>
+                              {currentUser?.role === 'Admin' && <button type="button" title="Wapas (revert)" onClick={() => { const o = [...orders, ...archivedOrders].find(x => x?.customerId === cust.id && x?.date === checkinDate); if (o) handleRevertOrder(o); }}><i className="fa-solid fa-rotate-left"></i></button>}
+                            </div>}
+                            {pendingOrder && <button type="button" className="zr-btn is-amber" onClick={() => startOrderSettlement(pendingOrder)}>Settle karein ({products.find(p => p.id === pendingOrder.product)?.name} × {pendingOrder.qty})</button>}
+                            {!done && !pendingOrder && <>
+                              <div className="zr-row">
+                                {activeProducts.length > 1 && <select value={config.productId} onChange={e => updateIndividualCheckinState(cust.id, 'productId', e.target.value)} className="zr-select">{activeProducts.map(p => <option key={p.id} value={p.id}>{p.name} — {zxRs(zxRateFor(cust, p.id))}</option>)}</select>}
+                                <select value={riderId} onChange={e => updateIndividualCheckinState(cust.id, 'riderId', e.target.value)} className={`zr-select is-rider ${riderId ? '' : 'is-warn'}`}><option value="">Rider?</option>{activeRiders.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select>
+                              </div>
+                              <div className="zr-steps">
+                                <div><span>Bottle</span><div className="zr-step"><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'qty', Math.max(1, config.qty - 1))}>−</button><b>{config.qty}</b><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'qty', config.qty + 1)}>+</button></div></div>
+                                {config.productId === 'prod-19l' && <div><span>Khali wapas</span><div className="zr-step"><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'returnedEmpties', Math.max(0, config.returnedEmpties - 1))}>−</button><b>{config.returnedEmpties}</b><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'returnedEmpties', config.returnedEmpties + 1)}>+</button></div></div>}
+                                <div className="zr-amt"><span>Raqam</span><b>{zxRs(rate * config.qty)}</b></div>
+                              </div>
+                              <div className="zr-pay">
+                                <button type="button" className="is-c" onClick={() => handleInstantDeliveryConfirm(cust, 'Received')}>Cash</button>
+                                <button type="button" className="is-o" onClick={() => handleInstantDeliveryConfirm(cust, 'Online')}>Online</button>
+                                <button type="button" className="is-u" onClick={() => handleInstantDeliveryConfirm(cust, 'Pending')}>Udhaar</button>
+                                {pkg > 0 && <button type="button" className="is-p" onClick={() => handleInstantDeliveryConfirm(cust, 'Package')}>Package</button>}
+                                {canCancel && <button type="button" className="is-x" title="Aaj delivery nahi" onClick={() => handleInstantDeliveryConfirm(cust, 'Cancelled')}><i className="fa-solid fa-ban"></i></button>}
+                              </div>
+                            </>}
+                          </div>
+                        );
+                      })}
+                      {!list.length && <div className="zx-empty" style={{ padding:'50px 10px', gridColumn:'1 / -1' }}><i className={`fa-solid ${routeView === 'pending' && sortedRouteCustomers.length ? 'fa-circle-check text-emerald-400' : 'fa-route'}`}></i>{routeView === 'pending' && sortedRouteCustomers.length ? 'Shabash! Is route ki saari deliveries ho gayin.' : q ? 'Is naam/number se koi customer nahi mila.' : 'Is route mein koi active customer nahi.'}</div>}
+                    </div>}
+
+                    {routeLayout === 'list' && <div className="zx-rs-list mt-4">
                       <div className="zx-rs-head"><span></span><span>Customer</span><span>Product</span><span className="text-center">Bottles</span><span className="text-center">Khali wapas</span><span>Rider</span><span className="text-right">Raqam</span><span className="text-center">Payment</span></div>
                       {list.map(cust => {
                         const config = checkinStates[cust.id] || { productId:'prod-19l', qty:1, returnedEmpties:1, paymentStatus:'Received', selected:true };
@@ -9987,7 +10042,8 @@
                         );
                       })}
                       {!list.length && <div className="zx-empty" style={{ padding:'50px 10px' }}><i className={`fa-solid ${routeView === 'pending' && sortedRouteCustomers.length ? 'fa-circle-check text-emerald-400' : 'fa-route'}`}></i>{routeView === 'pending' && sortedRouteCustomers.length ? 'Shabash! Is route ki saari deliveries ho gayin.' : q ? 'Is naam/number se koi customer nahi mila.' : 'Is route mein koi active customer nahi.'}</div>}
-                    </div>
+                    </div>}
+                    {!isStaffSession && <button type="button" onClick={handleTriggerDayClose} className="zr-dayclose"><i className="fa-solid fa-moon mr-2"></i>Din Band Karein ({checkinDate})</button>}
                   </div>
                 );
               })()}
