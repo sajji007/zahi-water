@@ -170,6 +170,49 @@
       appId: '1:847303832008:web:4ccfc6df418ac5d152d0fd'
     };
     const ZAHI_PLANT_ID = 'neer';
+    // V1.4 quick login: accounts saved on THIS device, opened with a 6-digit PIN (works offline).
+    const ZX_PIN_LEN = 6;
+    const zxDevice = {
+      key: 'zahi_device_accounts',
+      list() { try { const v = JSON.parse(window.zahiStorage.getItem(this.key) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } },
+      save(list) { window.zahiStorage.setItem(this.key, JSON.stringify(list || [])); },
+      find(memberId) { return this.list().find(a => a.memberId === memberId) || null; },
+      upsert(acc) { const list = this.list().filter(a => a.memberId !== acc.memberId); list.unshift(acc); this.save(list); },
+      remove(memberId) { this.save(this.list().filter(a => a.memberId !== memberId)); },
+      patch(memberId, patch) { this.save(this.list().map(a => a.memberId === memberId ? { ...a, ...patch } : a)); }
+    };
+    const zxHashPin = async (pin, salt) => {
+      const text = `zahi:${salt}:${pin}`;
+      try {
+        if (window.crypto?.subtle) {
+          const key = await window.crypto.subtle.importKey('raw', new TextEncoder().encode(text), 'PBKDF2', false, ['deriveBits']);
+          const bits = await window.crypto.subtle.deriveBits({ name:'PBKDF2', salt:new TextEncoder().encode(`zahi-water-${salt}`), iterations:60000, hash:'SHA-256' }, key, 256);
+          return 'p1:' + Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+      } catch (e) { /* fall back below */ }
+      let h1 = 0x811c9dc5, h2 = 0x1b873593;
+      for (let round = 0; round < 20000; round += 1) {
+        for (let i = 0; i < text.length; i += 1) { const c = text.charCodeAt(i) + round; h1 = Math.imul(h1 ^ c, 16777619) >>> 0; h2 = Math.imul(h2 ^ (c * 31), 2246822519) >>> 0; }
+      }
+      return 'f1:' + h1.toString(16) + h2.toString(16);
+    };
+    const zxNewSalt = () => Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    // Counts Firestore reads/writes made by THIS device today (free plan: 50,000 reads + 20,000 writes per day for the whole project).
+    const zxUsage = {
+      key: 'zahi_fb_usage',
+      today() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; },
+      get() {
+        let u = null;
+        try { u = JSON.parse(window.zahiStorage.getItem(this.key) || 'null'); } catch (e) { u = null; }
+        if (!u || u.date !== this.today()) u = { date: this.today(), r: 0, w: 0 };
+        return u;
+      },
+      add(kind, n) {
+        if (!n) return;
+        const u = this.get(); u[kind] = (u[kind] || 0) + n;
+        try { window.zahiStorage.setItem(this.key, JSON.stringify(u)); } catch (e) { /* ignore */ }
+      }
+    };
     const zahiCloud = (() => {
       let mainApp = null; let mainAuth = null;
       const bundle = () => { if (!window.__zahiFirebaseBundle) throw new Error('Firebase SDK load nahi hua.'); return window.__zahiFirebaseBundle; };
@@ -1178,14 +1221,14 @@
     // Zahi: automatic legacy reset disabled for safety (prepareV444FactoryReset).
 
     function App() {
-      const [activeTab, setActiveTab] = useState('dashboard'); 
+      const [activeTab, setActiveTab] = useState('dashboard');
       const [salesDeskMode, setSalesDeskMode] = useState('dispatch');
       const [expenseSubTab, setExpenseSubTab] = useState('daily');
       const [dangerSubTab, setDangerSubTab] = useState('selective-delete');
       const [settingsSubTab, setSettingsSubTab] = useState('staff-permissions');
       const [storeSubTab, setStoreSubTab] = useState('items');
       const [supplierSubTab, setSupplierSubTab] = useState('register');
-      const [reportType, setReportType] = useState('daily'); 
+      const [reportType, setReportType] = useState('daily');
       const [dashboardRange, setDashboardRange] = useState('Today');
       const [globalSearch, setGlobalSearch] = useState('');
       const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
@@ -1248,13 +1291,13 @@
       const [counterSearchQuery, setCounterSearchQuery] = useState('');
       const [counterDiscount, setCounterDiscount] = useState(0);
       const [counterDiscountMode, setCounterDiscountMode] = useState('Rs');
-      const [counterPaymentMethod, setCounterPaymentMethod] = useState('Received'); 
+      const [counterPaymentMethod, setCounterPaymentMethod] = useState('Received');
       const [counterTenderedAmount, setCounterTenderedAmount] = useState('');
-      const [counterCustId, setCounterCustId] = useState(''); 
-      
+      const [counterCustId, setCounterCustId] = useState('');
+
       // Dynamic Print payload structure (supports 'invoice' or 'ledger' templates on POS-80 width)
-      const [printData, setPrintData] = useState(null); 
-      
+      const [printData, setPrintData] = useState(null);
+
       // On-screen thermal receipt review state
       const [activeReceiptPreview, setActiveReceiptPreview] = useState(null);
 
@@ -1464,7 +1507,26 @@
       const [loginError, setLoginError] = useState('');
       const currentUserRef = useRef(null);
       const [setupForm, setSetupForm] = useState({ plant:'', user:'', pass:'', pass2:'' });
-      const [loginMode, setLoginMode] = useState('email');
+      const [loginMode, setLoginMode] = useState(() => zxDevice.list().length ? 'pin' : 'email');
+      const [deviceAccounts, setDeviceAccounts] = useState(() => zxDevice.list());
+      const [pinAccountId, setPinAccountId] = useState(() => zxDevice.list()[0]?.memberId || '');
+      const [pinEntry, setPinEntry] = useState('');
+      const [pinBusy, setPinBusy] = useState(false);
+      const [pinSetup, setPinSetup] = useState(null); // { member, first, value, stage }
+      const [mRegTab, setMRegTab] = useState('roz');
+      const [mRegDate, setMRegDate] = useState('');
+      const [mCustFilter, setMCustFilter] = useState('all');
+      const [mCustSearch, setMCustSearch] = useState('');
+      const [mOpenCard, setMOpenCard] = useState('');
+      const [mRemind, setMRemind] = useState(null); // { ids:[], idx:0, kind }
+      const [zxShowAllDue, setZxShowAllDue] = useState(false);
+      const [dayCloseOpen, setDayCloseOpen] = useState(false);
+      const [zxFeaturesOpen, setZxFeaturesOpen] = useState(false);
+      const [zxVerifyDraft, setZxVerifyDraft] = useState({});
+      const [zxPkgDraft, setZxPkgDraft] = useState({ bottles:'', amount:'', mode:'Cash' });
+      const [zxRateDraft, setZxRateDraft] = useState({});
+      const [zxSchedDraft, setZxSchedDraft] = useState(null);
+      const [zxBioReady, setZxBioReady] = useState(false);
       const [loginBusy, setLoginBusy] = useState('');
       const [loginPass2, setLoginPass2] = useState('');
       const [sidebarCollapsed, setSidebarCollapsed] = useState(() => zahiStorage.getItem('zahi_sidebar_collapsed') === '1');
@@ -1620,7 +1682,7 @@
         visible: false,
         title: '',
         message: '',
-        type: 'info', 
+        type: 'info',
         onConfirm: null,
         onCancel: null,
         showCancel: true
@@ -2217,7 +2279,15 @@
         };
       };
 
+      // V1.4: each kind of data is synced once (older builds wrote the same data under 2-3 names).
+      const ZX_SYNC_MODULES = ['customers','orders','archivedOrders','payments','inventoryOpening','inventoryMovements','products','wholesaleCustomers','wholesaleOrders','distributors','distributorOrders','distributorPayments','distributorPrices','expenses','fixedExpenses','handovers','riders','staff','storeItems','storeMovements','suppliers','purchases','supplierPayments','devices','emptyJarMovements','recycleBin','settings','companySettings','printSettings','categorySettings'];
       const getLiveSyncModules = () => {
+        const all = getAllLiveSyncModules();
+        const picked = {};
+        ZX_SYNC_MODULES.forEach(name => { if (all[name]) picked[name] = all[name]; });
+        return picked;
+      };
+      const getAllLiveSyncModules = () => {
         const now = new Date().toISOString();
         const oldStableStamp = '1970-01-01T00:00:00.000Z';
         const inventoryOpeningRecords = Object.entries(inventoryOpening || {}).map(([key, value]) => ({ id: key, key, value: Number(value) || 0, updatedAt: zahiStorage.getItem(`neer_inventory_opening_stamp_${key}`) || oldStableStamp }));
@@ -2295,7 +2365,9 @@
         console.info('[NEER sync queue]', { moduleName, id: normalized.id, op, deviceId: normalized.deviceId, updatedAt: normalized.updatedAt });
       };
 
-      const queuePermanentDelete = (moduleName, record, reason = 'Admin final delete') => {
+      const queuePermanentDelete = (rawModuleName, record, reason = 'Admin final delete') => {
+        // V1.4 syncs each kind of data under one name.
+        const moduleName = ({ customerOrders:'orders', wholesaleShops:'wholesaleCustomers', recovery:'payments', cashSheet:'handovers', riderReports:'handovers' })[rawModuleName] || rawModuleName;
         if (!moduleName || !record) return null;
         const id = buildStableCloudId(moduleName, record);
         const stamp = new Date().toISOString();
@@ -2635,6 +2707,7 @@
         }
         const ref = doc(runtime.db, ...liveModulePath(moduleName), localRecord.id);
         const cloudSnap = await getDoc(ref);
+        zxUsage.add('r', 1);
         const cloudRecord = cloudSnap.exists() ? cloudSnap.data() : null;
         let localTime = getTimeValue(localRecord.updatedAt);
         const cloudTime = getTimeValue(cloudRecord?.updatedAt);
@@ -2657,11 +2730,13 @@
 
         await setDoc(ref, {
           ...localRecord,
+          _srv: runtime.modules.serverTimestamp(),
           syncStatus: op === 'delete' ? 'deleted' : 'synced',
           deleted: op === 'delete' ? true : Boolean(localRecord.deleted),
           syncedAt: new Date().toISOString(),
           syncReason: reason
         }, { merge: true });
+        zxUsage.add('w', 1);
         updateSyncDebug({ lastUploadModule:moduleName, lastRecordId:localRecord.id, lastError:'', listenerActive:Boolean(cloudRuntimeRef.current.listenerUnsubscribe) });
         console.info('[NEER sync upload]', { moduleName, recordId: localRecord.id, deviceId: localRecord.deviceId, op, reason, localUpdatedAt: localRecord.updatedAt, cloudUpdatedAt: cloudRecord?.updatedAt, conflictResult });
         return { uploaded: 1, downloaded: 0, skipped: 0 };
@@ -2692,109 +2767,138 @@
         return totals;
       };
 
-      const uploadAllLocalLiveRecords = async (reason = 'full-local-scan') => {
+      // ---- V1.4 incremental sync -------------------------------------------------
+      // A device reads everything only once (first sync). After that it only asks
+      // Firestore for records whose server time (_srv) is newer than what it has seen.
+      const zxCursorKey = (moduleName) => `zahi_sync_cursor_${ZAHI_PLANT_ID}_${moduleName}`;
+      const zxGetCursor = (moduleName) => Number(zahiStorage.getItem(zxCursorKey(moduleName)) || 0) || 0;
+      const zxBumpCursor = (moduleName, data) => {
+        const t = data?._srv && typeof data._srv.toMillis === 'function' ? data._srv.toMillis() : 0;
+        if (t > zxGetCursor(moduleName)) zahiStorage.setItem(zxCursorKey(moduleName), String(t));
+      };
+      const zxFullDoneKey = `zahi_sync_full_done_${ZAHI_PLANT_ID}_v14`;
+
+      // First sync on a device (or "Poora Sync" button): read all cloud records once,
+      // then upload only the local records that the cloud does not have or has older.
+      const uploadAllLocalLiveRecords = async (reason = 'full-local-scan', remoteTimes = null) => {
+        const runtime = cloudRuntimeRef.current;
+        const { doc, setDoc, serverTimestamp } = runtime.modules || {};
+        if (!runtime.db || !doc) return { uploaded: 0, downloaded: 0, skipped: 0 };
         const modulesMap = getLiveSyncModules();
-        let totals = { uploaded: 0, downloaded: 0, skipped: 0 };
-        console.info('[NEER sync] full local scan upload started', { reason, modules: Object.keys(modulesMap) });
+        let uploaded = 0;
         for (const [moduleName, records] of Object.entries(modulesMap)) {
-          for (const record of records) {
-            const result = await uploadLiveRecordToFirestore(moduleName, record, record.deleted ? 'delete' : 'upsert', reason);
-            totals.uploaded += result.uploaded || 0;
-            totals.downloaded += result.downloaded || 0;
-            totals.skipped += result.skipped || 0;
+          const known = remoteTimes?.[moduleName] || {};
+          for (const [index, raw] of records.entries()) {
+            const record = buildLiveRecord(moduleName, raw, index, raw?.deleted ? 'delete' : 'upsert', raw?.updatedAt || new Date().toISOString());
+            if (!record?.id) continue;
+            const cloudTime = known[record.id];
+            if (cloudTime !== undefined && cloudTime >= getTimeValue(record.updatedAt)) continue;
+            if (getPermanentTombstone(moduleName, record.id) && !record.deleted) continue;
+            await setDoc(doc(runtime.db, ...liveModulePath(moduleName), record.id), { ...record, _srv: serverTimestamp(), syncStatus: record.deleted ? 'deleted' : 'synced', syncedAt: new Date().toISOString(), syncReason: reason }, { merge: true });
+            zxUsage.add('w', 1);
+            uploaded += 1;
           }
         }
-        if (totals.uploaded) setCloudUploadedCount(prev => { const next = prev + totals.uploaded; zahiStorage.setItem('neer_fb_uploaded_count', String(next)); return next; });
-        if (totals.downloaded) setCloudDownloadedCount(prev => { const next = prev + totals.downloaded; zahiStorage.setItem('neer_fb_downloaded_count', String(next)); return next; });
-        console.info('[NEER sync] full local scan upload complete', totals);
-        return totals;
+        if (uploaded) setCloudUploadedCount(prev => { const next = prev + uploaded; zahiStorage.setItem('neer_fb_uploaded_count', String(next)); return next; });
+        console.info('[Zahi sync] full reconcile upload', { reason, uploaded });
+        return { uploaded, downloaded: 0, skipped: 0 };
       };
 
-      // Kept under its original public name because older Windows/Android callers
-      // use it. This is the one-shot companion to the onSnapshot live listeners.
-      const pullRemoteLiveRecordsOnce = async (db, modules) => {
-        const { collection, getDocs } = modules;
+      const pullRemoteLiveRecordsOnce = async (db, modules, { full = false } = {}) => {
+        const { collection, getDocs, query, where, Timestamp } = modules;
         const moduleNames = Object.keys(getLiveSyncModules());
         let remoteRecordsCount = 0;
+        const remoteTimes = {};
         const counts = await Promise.all(moduleNames.map(async moduleName => {
-          const snapshot = await getDocs(collection(db, ...liveModulePath(moduleName)));
+          const ref = collection(db, ...liveModulePath(moduleName));
+          const cursor = zxGetCursor(moduleName);
+          const q = full ? ref : query(ref, where('_srv', '>', Timestamp.fromMillis(cursor)));
+          const snapshot = await getDocs(q);
+          zxUsage.add('r', Math.max(1, snapshot.size || 0));
           remoteRecordsCount += snapshot.size || 0;
+          remoteTimes[moduleName] = {};
           let moduleDownloaded = 0;
           snapshot.forEach(docSnap => {
             const remoteRecord = docSnap.data();
             if (!remoteRecord) return;
+            remoteTimes[moduleName][docSnap.id] = getTimeValue(remoteRecord.updatedAt);
+            zxBumpCursor(moduleName, remoteRecord);
             moduleDownloaded += applyLiveRecordToLocal(moduleName, remoteRecord);
           });
           return moduleDownloaded;
         }));
         const downloaded = counts.reduce((sum, count) => sum + count, 0);
-        const syncDetail = { lastDownloadModule: 'bootstrap', remoteRecordsCount, pendingQueueCount: getPendingSyncQueue().length, listenerActive: Boolean(cloudRuntimeRef.current.listenerUnsubscribe) };
+        const syncDetail = { lastDownloadModule: full ? 'full-sync' : 'changes', remoteRecordsCount, pendingQueueCount: getPendingSyncQueue().length, listenerActive: Boolean(cloudRuntimeRef.current.listenerUnsubscribe) };
         if (downloaded > 0) {
-          setCloudDownloadedCount(prev => {
-            const next = prev + downloaded;
-            zahiStorage.setItem('neer_fb_downloaded_count', String(next));
-            return next;
-          });
+          setCloudDownloadedCount(prev => { const next = prev + downloaded; zahiStorage.setItem('neer_fb_downloaded_count', String(next)); return next; });
           forceAppDataChanged('firebase-bootstrap-merged', { ...syncDetail, lastMergeTime: new Date().toISOString(), lastError: '' });
-          console.info('[NEER sync] bootstrap remote record download complete', { downloaded });
-        } else {
-          updateSyncDebug({ ...syncDetail, lastError: '' });
-        }
-        return downloaded;
+        } else updateSyncDebug({ ...syncDetail, lastError: '' });
+        return full ? { downloaded, remoteTimes } : downloaded;
+      };
+
+      const zxFullReconcile = async (db, modules, reason = 'first-sync') => {
+        setCloudStatus('Pehli dafa poora data mila raha hai…');
+        const { downloaded, remoteTimes } = await pullRemoteLiveRecordsOnce(db, modules, { full: true });
+        // Let React apply the downloaded records before comparing local copies.
+        await new Promise(r => setTimeout(r, 900));
+        const totals = await uploadAllLocalLiveRecords(reason, remoteTimes);
+        zahiStorage.setItem(zxFullDoneKey, new Date().toISOString());
+        return { downloaded, uploaded: totals.uploaded };
       };
 
       const pullRemoteSectionsOnce = pullRemoteLiveRecordsOnce;
 
       const startRealtimeCloudListeners = (db, modules) => {
-        const { collection, onSnapshot } = modules;
+        const { collection, onSnapshot, query, where, Timestamp } = modules;
         if (cloudRuntimeRef.current.listenerUnsubscribe) cloudRuntimeRef.current.listenerUnsubscribe();
         const unsubscribers = [];
         Object.keys(getLiveSyncModules()).forEach(moduleName => {
-          const recordsRef = collection(db, ...liveModulePath(moduleName));
+          // Only records changed after this device's last seen server time.
+          const recordsRef = query(collection(db, ...liveModulePath(moduleName)), where('_srv', '>', Timestamp.fromMillis(zxGetCursor(moduleName))));
+          let first = true;
           const unsub = onSnapshot(recordsRef, (snapshot) => {
             let downloaded = 0;
             const receivedAt = new Date().toISOString();
-            const remoteRecordsCount = snapshot.size || 0;
-            snapshot.docChanges().forEach(change => {
+            const changes = snapshot.docChanges();
+            if (!snapshot.metadata.fromCache) zxUsage.add('r', first ? Math.max(1, changes.length) : changes.length);
+            first = false;
+            changes.forEach(change => {
+              if (change.type === 'removed') return;
               const remoteRecord = change.doc.data();
-              if (!remoteRecord) {
-                console.info('[NEER sync empty snapshot record ignored]', { moduleName });
-                return;
-              }
+              if (!remoteRecord) return;
+              zxBumpCursor(moduleName, remoteRecord);
               downloaded += applyLiveRecordToLocal(moduleName, remoteRecord);
             });
             if (downloaded > 0) {
-              setCloudDownloadedCount(prev => {
-                const next = prev + downloaded;
-                zahiStorage.setItem('neer_fb_downloaded_count', String(next));
-                return next;
-              });
-              console.info('[NEER sync realtime download]', { moduleName, downloaded });
+              setCloudDownloadedCount(prev => { const next = prev + downloaded; zahiStorage.setItem('neer_fb_downloaded_count', String(next)); return next; });
             }
             zahiStorage.setItem('neer_fb_last_sync', receivedAt);
             setCloudLastSync(receivedAt);
             setCloudError('');
-            updateSyncDebug({ lastError:'', lastDownloadModule:moduleName, remoteRecordsCount, pendingQueueCount:getPendingSyncQueue().length, listenerActive:true });
+            cloudRuntimeRef.current.failures = 0;
             setCloudStatus('Cloud Mode ON');
           }, (error) => {
             const detail = `${error?.code ? `${error.code}: ` : ''}${error?.message || String(error)}`;
-            console.error('[NEER sync] realtime listener error', { moduleName, error });
+            console.error('[Zahi sync] realtime listener error', { moduleName, error });
             zahiStorage.setItem('neer_fb_pending_sync', 'true');
             setCloudError(detail);
-            updateSyncDebug({ lastError:detail, lastDownloadModule:moduleName, listenerActive:false, pendingQueueCount:getPendingSyncQueue().length });
             setCloudStatus('Cloud Mode ON - reconnect pending');
             const staleUnsubscribe = cloudRuntimeRef.current.listenerUnsubscribe;
             cloudRuntimeRef.current.listenerUnsubscribe = null;
             cloudRuntimeRef.current.db = null;
             cloudRuntimeRef.current.bootstrapDone = false;
-            cloudRuntimeRef.current.nextReconnectAt = Date.now() + 2000;
+            cloudRuntimeRef.current.nextReconnectAt = Date.now() + zxBackoffMs();
             if (staleUnsubscribe) setTimeout(() => staleUnsubscribe(), 0);
           });
           unsubscribers.push(unsub);
         });
         cloudRuntimeRef.current.listenerUnsubscribe = () => unsubscribers.forEach(unsub => unsub && unsub());
-        updateSyncDebug({ listenerActive:true, connectedDevicesCount:(Array.isArray(devices) ? devices : []).filter(device => device.deleted !== true && device.approvalStatus !== 'Rejected').length });
-        console.info('[NEER sync] realtime record listeners started', { modules: Object.keys(getLiveSyncModules()).length });
+        updateSyncDebug({ listenerActive:true });
+      };
+      // Wait longer after each failed connect: 4s, 8s, 16s … up to 5 minutes.
+      const zxBackoffMs = () => {
+        const n = (cloudRuntimeRef.current.failures = (cloudRuntimeRef.current.failures || 0) + 1);
+        return Math.min(300000, 4000 * Math.pow(2, Math.min(n - 1, 7)));
       };
 
       const initializeFirebaseRuntime = async () => {
@@ -2852,33 +2956,16 @@
         const onlineAllowed = isCloudOnline || zahiStorage.getItem('neer_fb_online') === 'true';
         if (!onlineAllowed || !runtime.db || !runtime.modules || runtime.isSyncing) return false;
         runtime.isSyncing = true;
-        setCloudStatus('Syncing record queue...');
         try {
-          const deviceId = getCloudDeviceId();
-          const syncedAt = new Date().toISOString();
-          console.info('[NEER sync] sync started', { reason, deviceId });
-          const { doc, setDoc } = runtime.modules;
-          await setDoc(doc(runtime.db, 'plants', ZAHI_PLANT_ID), {
-            app: companySettings?.softwareName || 'Zahi Water Management',
-            appVersion: APP_VERSION,
-            projectId: getSavedFirebaseConfig().projectId,
-            deviceId,
-            reason,
-            updatedAt: syncedAt,
-            moduleNames: Object.keys(getLiveSyncModules()),
-            offlineJsonPreserved: true
-          }, { merge: true });
           const queueTotals = await flushPendingSyncQueue(reason);
-          const downloaded = await pullRemoteLiveRecordsOnce(runtime.db, runtime.modules);
-          const scanTotals = await uploadAllLocalLiveRecords(reason);
           const pendingAfterSync = getPendingSyncQueue().length;
           zahiStorage.setItem('neer_fb_pending_sync', pendingAfterSync ? 'true' : 'false');
+          const syncedAt = new Date().toISOString();
           zahiStorage.setItem('neer_fb_last_sync', syncedAt);
           setCloudLastSync(syncedAt);
           setCloudError('');
           setCloudStatus(pendingAfterSync ? `Cloud Mode ON · ${pendingAfterSync} pending retry` : 'Cloud Mode ON');
-          console.info('[NEER sync] sync complete', { reason, queueTotals, downloaded, scanTotals, pendingAfterSync, syncedAt });
-          return true;
+          return queueTotals;
         } catch (error) {
           const detail = `${error?.code ? `${error.code}: ` : ''}${error?.message || String(error)}`;
           zahiStorage.setItem('neer_fb_pending_sync', 'true');
@@ -2906,15 +2993,18 @@
         try {
           cloudRuntimeRef.current.bootstrapDone = false;
           const { db, modules } = await withFirebaseTimeout(initializeFirebaseRuntime(), 12000, 'Firebase initialization');
-          await testFirestoreConnection(db, modules);
           setIsCloudOnline(true);
           cloudRuntimeRef.current.nextReconnectAt = 0;
           setCloudStatus('Uploading pending local changes...');
           const queueTotals = await flushPendingSyncQueue('go-online-pending-first');
-          setCloudStatus('Reconciling cloud records...');
-          const downloaded = await pullRemoteLiveRecordsOnce(db, modules);
-          const scanTotals = await uploadAllLocalLiveRecords('go-online-local-reconcile');
+          let downloaded = 0, scanTotals = { uploaded: 0 };
+          if (!zahiStorage.getItem(zxFullDoneKey)) {
+            const r = await zxFullReconcile(db, modules, 'first-sync-on-device');
+            downloaded = r.downloaded; scanTotals = { uploaded: r.uploaded };
+          }
+          setCloudStatus('Live sync…');
           startRealtimeCloudListeners(db, modules);
+          cloudRuntimeRef.current.failures = 0;
           cloudRuntimeRef.current.bootstrapDone = true;
           const pendingAfterConnect = getPendingSyncQueue().length;
           zahiStorage.setItem('neer_fb_pending_sync', pendingAfterConnect ? 'true' : 'false');
@@ -2932,7 +3022,7 @@
           console.error('Firebase online sync failed:', error);
           disconnectFirebaseRuntime('Cloud Mode ON - connection error');
           zahiStorage.setItem('neer_fb_pending_sync', 'true');
-          cloudRuntimeRef.current.nextReconnectAt = Date.now() + 4000;
+          cloudRuntimeRef.current.nextReconnectAt = Date.now() + zxBackoffMs();
           setCloudStatus(navigator.onLine === false ? 'Cloud Mode ON - internet unavailable' : 'Cloud Mode ON - reconnect pending');
           setCloudError(detail);
           if (showToast) triggerToast(`Firebase error: ${detail}`, 'error');
@@ -3175,7 +3265,7 @@
       const handlePrintInvoice = (invoiceObj, options = {}) => {
         if (!hasPermission('print')) return triggerToast('Access Denied: Print permission required.', 'error');
         if (!invoiceObj) return;
-        
+
         // Match cart configuration inside print output structure
         let cartItems = invoiceObj.items || (invoiceObj.fullCart ? invoiceObj.fullCart.map(item => {
           return {
@@ -3447,7 +3537,7 @@
           id: generatedInvoiceId,
           customerId: counterCustId || 'C-WALKIN',
           customerName: activeCustomerObj ? activeCustomerObj.name : "Walk-In Customer",
-          product: counterCart[0].id, 
+          product: counterCart[0].id,
           qty: counterCart[0].qty,
           freeQty: Number(counterCart[0].freeQty) || 0,
           time: 'Retail Checkout Desk',
@@ -3535,6 +3625,48 @@
         setCounterCustId('');
       };
 
+      // ===== V1.4 feature switches (Settings → Features). Default: ON =====
+      const ZX_FEATURES = [
+        { id:'schedule', icon:'fa-calendar-week', label:'Delivery Schedule', desc:'Customer ki baari: roz, har doosre din, ya hafte ke din. Route sheet mein sirf aaj wale.' },
+        { id:'customRate', icon:'fa-tags', label:'Customer ka apna Rate', desc:'Har customer ka khaas rate — entry par khud lag jata hai.' },
+        { id:'package', icon:'fa-box-open', label:'Advance / Package', desc:'Pehle se paise, maslan 30 bottle ka package. Bottle kam hoti jayegi.' },
+        { id:'profit', icon:'fa-chart-line', label:'Rozana Munafa', desc:'Sale − kharche = munafa. Din band aur Register mein.' },
+        { id:'udhaarReminder', icon:'fa-brands fa-whatsapp', label:'Udhaar Yaad-dihani', desc:'Udhaar walon ko aik aik kar ke WhatsApp par baqi bhejein.' },
+        { id:'bottleAlert', icon:'fa-recycle', label:'Bottle Alert', desc:'Jin ke paas zyada khali bottle hon ya der se nahi aaye.' },
+        { id:'riderReport', icon:'fa-motorcycle', label:'Rider Report', desc:'Har rider ki bottles, cash aur mahane ka commission.' },
+        { id:'export', icon:'fa-file-excel', label:'Excel Export', desc:'Roznamcha, customers aur udhaar Excel (CSV) mein.' }
+      ];
+      const zxFeat = (id) => companySettings?.features?.[id] !== false;
+      const zxSetFeat = (id, on) => {
+        setCompanySettings(prev => ({ ...prev, features:{ ...(prev?.features || {}), [id]:on } }));
+        zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString());
+        recordActivity(`Feature ${on ? 'ON' : 'OFF'}`, 'Settings', id);
+      };
+      const ZX_WEEKDAYS = ['Itwar','Pir','Mangal','Budh','Jumerat','Juma','Hafta'];
+      const zxDaysBetween = (a, b) => Math.round((new Date(`${b}T12:00:00`) - new Date(`${a}T12:00:00`)) / 86400000);
+      // Is this customer's delivery due on `date`? No schedule = every day.
+      const zxIsDue = (c, date) => {
+        const sc = c?.schedule;
+        if (!sc || !sc.type || sc.type === 'daily') return true;
+        if (sc.type === 'alternate') { const gap = Math.max(2, Number(sc.every) || 2); const d = zxDaysBetween(sc.start || date, date); return d >= 0 && d % gap === 0; }
+        if (sc.type === 'weekdays') { const wd = new Date(`${date}T12:00:00`).getDay(); return Array.isArray(sc.days) && sc.days.includes(wd); }
+        return true;
+      };
+      const zxScheduleText = (c) => {
+        const sc = c?.schedule;
+        if (!sc || !sc.type || sc.type === 'daily') return 'Roz';
+        if (sc.type === 'alternate') return `Har ${Math.max(2, Number(sc.every) || 2)} din baad`;
+        if (sc.type === 'weekdays') return (sc.days || []).map(d => ZX_WEEKDAYS[d]).join(', ') || 'Koi din nahi';
+        return 'Roz';
+      };
+      // Price for this customer: own rate (if feature ON) else product price.
+      const zxRateFor = (c, productId) => {
+        const product = products.find(p => p.id === productId);
+        const own = Number(c?.rates?.[productId]);
+        if (zxFeat('customRate') && Number.isFinite(own) && own > 0) return own;
+        return Number(product?.retail) || 0;
+      };
+
       const routesList = useMemo(() => {
         return [...new Set([...(categorySettings?.routeNames || []), ...customers.filter(c => c.activeStatus).map(c => c.area)].filter(Boolean))];
       }, [customers, categorySettings]);
@@ -3549,10 +3681,10 @@
         const initialStates = {};
         customers.forEach(cust => {
           initialStates[cust.id] = {
-            productId: 'prod-19l', 
+            productId: 'prod-19l',
             qty: 1,
             returnedEmpties: 1,
-            paymentStatus: 'Received', 
+            paymentStatus: 'Received',
             riderId: '',
             selected: true
           };
@@ -3586,6 +3718,8 @@
               paymentStatus: o.paymentStatus,
               product: o.product,
               qty: o.qty,
+              rate: o.rate,
+              totalBill: o.totalBill,
               riderName: o.riderName || ''
             };
           }
@@ -3595,8 +3729,8 @@
 
       const startOrderSettlement = (order) => {
         setActiveOrderToSettle(order);
-        setReturnedEmptiesCount(order.qty); 
-        setSettlePaymentType('Received'); 
+        setReturnedEmptiesCount(order.qty);
+        setSettlePaymentType('Received');
         setSettlementRiderId(order.riderId || '');
         setSettlementRecoveryAmount(0);
         setSettleModalOpen(true);
@@ -3616,11 +3750,7 @@
           return;
         }
 
-        const config = checkinStates[customer.id] || {
-          productId: 'prod-19l',
-          qty: 1,
-          returnedEmpties: 1
-        };
+        const config = { productId: 'prod-19l', qty: 1, returnedEmpties: 1, ...(checkinStates[customer.id] || {}) };
         if (actionType !== 'Cancelled' && !hasStock([{ id:config.productId, qty:Number(config.qty) }])) return;
 
         const routeRider = activeRiders.find(rider => rider.id === (config.riderId || selectedRouteRiderId));
@@ -3630,8 +3760,14 @@
         }
 
         const product = products.find(p => p.id === config.productId);
-        const billingValue = product ? product.retail * Number(config.qty) : 0;
+        const unitRate = zxRateFor(customer, config.productId);
+        const billingValue = product ? unitRate * Number(config.qty) : 0;
         const genInvoiceId = formatInvoiceId(invoiceCounter);
+        const isPackage = actionType === 'Package';
+        if (isPackage && (Number(customer.pkgBottles) || 0) < Number(config.qty)) {
+          triggerToast(`${customer.name} ke package mein sirf ${Number(customer.pkgBottles) || 0} bottle baqi hain.`, 'error');
+          return;
+        }
 
         if (actionType === 'Cancelled') {
           const loggedOrder = {
@@ -3667,10 +3803,13 @@
           qty: Number(config.qty),
           time: 'Daily Route Run',
           priority: 'Normal',
-          status: 'Delivered', 
-          paymentStatus: actionType === 'Online' ? 'Received' : actionType,
-          paymentMethod: actionType === 'Online' ? 'Online' : (actionType === 'Received' ? 'Rider Cash' : 'Udhaar'),
-          collectionMode: actionType === 'Online' ? 'Rider Online' : (actionType === 'Received' ? 'Rider Cash' : 'Udhaar'),
+          status: 'Delivered',
+          rate: unitRate,
+          totalBill: billingValue,
+          returnedEmpties: Number(config.returnedEmpties) || 0,
+          paymentStatus: actionType === 'Online' ? 'Received' : (isPackage ? 'Pending' : actionType),
+          paymentMethod: isPackage ? 'Package' : actionType === 'Online' ? 'Online' : (actionType === 'Received' ? 'Rider Cash' : 'Udhaar'),
+          collectionMode: isPackage ? 'Package' : actionType === 'Online' ? 'Rider Online' : (actionType === 'Received' ? 'Rider Cash' : 'Udhaar'),
           date: checkinDate,
           staff: currentUser.user,
           riderId: routeRider.id,
@@ -3685,7 +3824,7 @@
 
         setCustomers(prev => prev.map(c => {
           if (c.id === customer.id) {
-            let additionalUdhaar = actionType === 'Pending' ? billingValue : 0;
+            let additionalUdhaar = (actionType === 'Pending' || isPackage) ? billingValue : 0;
             let calculatedEmpties = c.emptyGallons;
 
             if (config.productId === 'prod-19l') {
@@ -3696,13 +3835,18 @@
             return {
               ...c,
               emptyGallons: Math.max(0, calculatedEmpties),
-              creditBalance: c.creditBalance + additionalUdhaar
+              creditBalance: (Number(c.creditBalance) || 0) + additionalUdhaar,
+              ...(isPackage ? { pkgBottles: Math.max(0, (Number(c.pkgBottles) || 0) - Number(config.qty)) } : {}),
+              lastDeliveryDate: checkinDate,
+              updatedAt: new Date().toISOString()
             };
           }
           return c;
         }));
 
-        triggerToast(`Confirmed! ${customer.name} marked as ${actionType === 'Online' ? 'Rider Online' : actionType === 'Received' ? 'Cash Spot' : 'Udhaar On-Account'}`, "success");
+        const pkgLeft = isPackage ? Math.max(0, (Number(customer.pkgBottles) || 0) - Number(config.qty)) : null;
+        triggerToast(`${customer.name}: ${actionType === 'Online' ? 'Online' : actionType === 'Received' ? 'Cash' : isPackage ? `Package (${pkgLeft} baqi)` : 'Udhaar'} ✓`, "success");
+        if (isPackage && pkgLeft <= 2) setTimeout(() => triggerToast(`${customer.name} ka package khatam hone wala hai (${pkgLeft} bottle).`, 'info'), 900);
       };
 
       // Handle Quick Registration in Dispatch Tab
@@ -3734,7 +3878,7 @@
         };
 
         setCustomers(prev => [...prev, newCust]);
-        
+
         // Auto-select / bind this newly registered customer for booking
         setManualPhone(quickRegPhone.trim());
         setManualName(quickRegName.trim());
@@ -3763,7 +3907,7 @@
           return;
         }
         const uniqueAreas = [...new Set(customers.map(c => c.area))];
-        const matched = uniqueAreas.filter(area => 
+        const matched = uniqueAreas.filter(area =>
           area.toLowerCase().includes(val.toLowerCase())
         );
         setDispatchRouteSuggestions(matched);
@@ -3772,8 +3916,8 @@
       const handleManualPhoneChange = (val) => {
         setManualPhone(val);
         if (val.trim().length > 1) {
-          const matches = customers.filter(c => 
-            c.phone.includes(val) || 
+          const matches = customers.filter(c =>
+            c.phone.includes(val) ||
             c.name.toLowerCase().includes(val.toLowerCase())
           );
           setManualSuggestions(matches);
@@ -3788,7 +3932,7 @@
       const handleManualNameChange = (val) => {
         setManualName(val);
         if (val.trim().length > 1) {
-          const matches = customers.filter(c => 
+          const matches = customers.filter(c =>
             c.name.toLowerCase().includes(val.toLowerCase()) ||
             c.phone.includes(val)
           );
@@ -3838,7 +3982,7 @@
           return;
         }
         const uniqueAreas = [...new Set(customers.map(c => c.area))];
-        const matched = uniqueAreas.filter(area => 
+        const matched = uniqueAreas.filter(area =>
           area.toLowerCase().includes(val.toLowerCase())
         );
         setDispatchRouteSuggestions(matched);
@@ -3846,8 +3990,8 @@
 
       const handleCreateManualOrder = (e) => {
         e.preventDefault();
-        let standardMatch = customers.find(c => 
-          c.phone.trim() === manualPhone.trim() || 
+        let standardMatch = customers.find(c =>
+          c.phone.trim() === manualPhone.trim() ||
           c.name.trim().toLowerCase() === manualPhone.trim().toLowerCase() ||
           c.name.trim().toLowerCase() === manualName.trim().toLowerCase()
         );
@@ -3977,14 +4121,14 @@
           () => {
             const addedOrders = [];
             let tempInv = invoiceCounter;
-            
+
             const updatedCustomers = customers.map(c => {
               const config = checkinStates[c.id];
               const isProcessed = [...orders, ...archivedOrders].some(o => o?.customerId === c.id && o?.date === checkinDate && (o?.status === 'Delivered' || o?.status === 'Cancelled'));
-              
+
               if ((selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus && config?.selected && !isProcessed) {
                 const routeRider = activeRiders.find(rider => rider.id === (config.riderId || selectedRouteRiderId));
-                
+
                 const genInvoiceId = formatInvoiceId(tempInv);
                 tempInv += 1;
 
@@ -4060,8 +4204,9 @@
 
       const updateIndividualCheckinState = (customerId, field, value) => {
         setCheckinStates(prev => {
-          const updatedCust = { ...prev[customerId], [field]: value };
-          if (field === 'qty' && prev[customerId]?.returnedEmpties === prev[customerId]?.qty) {
+          const base = { productId:'prod-19l', qty:1, returnedEmpties:1, paymentStatus:'Received', riderId:'', selected:true, ...(prev[customerId] || {}) };
+          const updatedCust = { ...base, [field]: value };
+          if (field === 'qty' && base.returnedEmpties === base.qty) {
             updatedCust.returnedEmpties = Number(value);
           }
           return { ...prev, [customerId]: updatedCust };
@@ -4069,8 +4214,9 @@
       };
 
       const sortedRouteCustomers = useMemo(() => {
-        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus);
-        
+        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus)
+          .filter(c => zxShowAllDue || !zxFeat('schedule') || zxIsDue(c, checkinDate) || processedOrdersMap[c.id] || pendingOrdersMap[c.id]);
+
         return routeCusts.map(cust => {
           const processedInfo = processedOrdersMap[cust.id];
           return {
@@ -4083,7 +4229,7 @@
           if (!a.isProcessed && b.isProcessed) return -1;
           return 0;
         });
-      }, [customers, selectedCheckinRoute, processedOrdersMap]);
+      }, [customers, selectedCheckinRoute, processedOrdersMap, pendingOrdersMap, zxShowAllDue, companySettings, checkinDate]);
 
       const visibleRouteCustomers = useMemo(() => {
         if (hideCompletedRoute) {
@@ -4093,10 +4239,11 @@
       }, [sortedRouteCustomers, hideCompletedRoute]);
 
       const routeProgressStats = useMemo(() => {
-        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus);
+        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus)
+          .filter(c => zxShowAllDue || !zxFeat('schedule') || zxIsDue(c, checkinDate) || processedOrdersMap[c.id]);
         const total = routeCusts.length;
         if (total === 0) return { total: 0, completed: 0, percent: 0, cash: 0, udhaar: 0 };
-        
+
         let completedCount = 0;
         let routeCash = 0;
         let routeUdhaar = 0;
@@ -4106,7 +4253,7 @@
           if (proc) {
             completedCount++;
             const prod = products.find(p => p.id === proc.product);
-            const val = prod ? prod.retail * getLinePaidQty(proc) : 0;
+            const val = Number.isFinite(Number(proc.totalBill)) && proc.totalBill !== undefined ? Number(proc.totalBill) : (prod ? (Number(proc.rate) || prod.retail) * getLinePaidQty(proc) : 0);
             if (proc.status === 'Delivered') {
               if (proc.paymentStatus === 'Received') {
                 routeCash += val;
@@ -4124,15 +4271,15 @@
           cash: routeCash,
           udhaar: routeUdhaar
         };
-      }, [customers, selectedCheckinRoute, processedOrdersMap, products]);
+      }, [customers, selectedCheckinRoute, processedOrdersMap, products, zxShowAllDue, companySettings, checkinDate]);
 
       const getWhatsAppShareLink = (customer, orderData) => {
         if (!orderData) return "#";
         const phoneClean = customer.phone.replace(/[^0-9]/g, "");
         const formattedPhone = phoneClean.startsWith("0") ? "92" + phoneClean.slice(1) : phoneClean;
         const prod = products.find(p => p.id === orderData.product);
-        const currentBill = prod ? prod.retail * getLinePaidQty(orderData) : 0;
-        
+        const currentBill = orderData.totalBill !== undefined && orderData.totalBill !== null ? Number(orderData.totalBill) || 0 : (prod ? (Number(orderData.rate) || prod.retail) * getLinePaidQty(orderData) : 0);
+
         const msg = "Dear *" + customer.name + "*,\n\n" +
                     "*Neer Drinking Water* has confirmed your delivery.\n\n" +
                     "*Delivery Details*:\n" +
@@ -4144,7 +4291,7 @@
                     "*Total Outstanding*: *Rs. " + customer.creditBalance + "*\n" +
                     "*Empty Jars Balance*: *" + customer.emptyGallons + " Jars*\n\n" +
                     "Thank you! Neer Drinking Water Management.";
-                    
+
         return "https://api.whatsapp.com/send?phone=" + formattedPhone + "&text=" + encodeURIComponent(msg);
       };
 
@@ -4292,6 +4439,10 @@
         return hasPermission('distribution-master');
       };
       const canOpenTab = (tab) => {
+        if (tab === 'm-aaj') return canOpenTab('daily-checkin');
+        if (tab === 'm-register') return isAdminSession || canOpenTab('ledger');
+        if (tab === 'm-customers') return canOpenTab('customers');
+        if (tab === 'm-cash') return canOpenTab('staff-cash-handovers') || isAdminSession;
         if (tab === 'staff') return Object.keys(SETTINGS_SUBTAB_PERMISSION).some(canOpenSettingsSubTab);
         if (tab === 'danger-zone') return hasPermission('edit-records') || hasPermission('delete-records');
         if (tab === 'wholesale') return hasPermission('wholesale-register') || hasPermission('wholesale-orders');
@@ -6132,10 +6283,78 @@
 
       const zxFinishLogin = (member) => {
         resetCounterSaleDraft();
-        setActiveTab('dashboard');
+        setActiveTab(typeof window !== 'undefined' && window.innerWidth < 1024 ? 'm-aaj' : 'dashboard');
         setCurrentUser({ id:member.id, user: member.user, email: member.email || '', role: member.role, master: member.master === true, permissions:member.permissions || [] });
         recordActivity('Login', 'Security', `${member.user} signed in`);
         setLoginUser(''); setLoginPass(''); setLoginPass2(''); setLoginError('');
+        setPinEntry('');
+      };
+      const zxRefreshDeviceAccounts = () => setDeviceAccounts(zxDevice.list());
+      const zxAskPinSetup = (member) => {
+        if (!member?.id) return;
+        if (zxDevice.find(member.id)?.pinHash) return;
+        setPinSetup({ member, first:'', value:'', stage:1, error:'' });
+      };
+      const zxPinSetupDigit = async (digit) => {
+        if (!pinSetup) return;
+        if (digit === 'del') return setPinSetup(p => ({ ...p, value:p.value.slice(0, -1), error:'' }));
+        const value = (pinSetup.value + digit).slice(0, ZX_PIN_LEN);
+        if (value.length < ZX_PIN_LEN) return setPinSetup(p => ({ ...p, value, error:'' }));
+        if (pinSetup.stage === 1) {
+          if (/^(\d)\1{5}$/.test(value) || value === '123456' || value === '654321') return setPinSetup(p => ({ ...p, value:'', error:'Itna aasaan PIN nahi — koi aur 6 hindse rakhein.' }));
+          return setPinSetup(p => ({ ...p, first:value, value:'', stage:2, error:'' }));
+        }
+        if (value !== pinSetup.first) return setPinSetup(p => ({ ...p, value:'', first:'', stage:1, error:'Dono PIN match nahi huay. Dobara likhein.' }));
+        const salt = zxNewSalt();
+        const pinHash = await zxHashPin(value, salt);
+        const m = pinSetup.member;
+        zxDevice.upsert({ memberId:m.id, user:m.user, email:m.email || '', role:m.role, master:m.master === true, salt, pinHash, fails:0, lockUntil:0, addedAt:new Date().toISOString() });
+        zxRefreshDeviceAccounts();
+        setPinAccountId(m.id);
+        setPinSetup(null);
+        triggerToast('PIN ban gaya. Ab is device par sirf PIN se khulega.', 'success');
+      };
+      const zxPinLoginDigit = async (digit) => {
+        if (pinBusy) return;
+        if (digit === 'del') { setPinEntry(v => v.slice(0, -1)); setLoginError(''); return; }
+        const next = (pinEntry + digit).slice(0, ZX_PIN_LEN);
+        setPinEntry(next);
+        setLoginError('');
+        if (next.length < ZX_PIN_LEN) return;
+        const acc = zxDevice.find(pinAccountId);
+        if (!acc) { setPinEntry(''); return setLoginError('Pehle apna account chunein.'); }
+        if (Number(acc.lockUntil || 0) > Date.now()) {
+          setPinEntry('');
+          return setLoginError(`Ghalat PIN zyada dafa. ${Math.ceil((acc.lockUntil - Date.now()) / 60000)} minute baad koshish karein.`);
+        }
+        setPinBusy(true);
+        const hash = await zxHashPin(next, acc.salt);
+        setPinBusy(false);
+        setPinEntry('');
+        if (hash !== acc.pinHash) {
+          const fails = Number(acc.fails || 0) + 1;
+          if (fails >= 10) {
+            zxDevice.remove(acc.memberId); zxRefreshDeviceAccounts();
+            setLoginMode('email'); setLoginUser(acc.email || '');
+            return setLoginError('10 dafa ghalat PIN — hifazat ke liye PIN hata diya gaya. Email aur password se login karein.');
+          }
+          zxDevice.patch(acc.memberId, { fails, lockUntil: fails % 5 === 0 ? Date.now() + 5 * 60000 : 0 });
+          return setLoginError(fails % 5 === 0 ? 'Ghalat PIN 5 dafa. 5 minute ruk kar koshish karein.' : `Ghalat PIN. (${fails}/10)`);
+        }
+        zxLoginDeviceAccount(acc);
+      };
+      const zxLoginDeviceAccount = (acc) => {
+        const list = safeReadArray('neer_staff', []);
+        const member = list.find(item => item && item.id === acc.memberId && item.deleted !== true)
+          || list.find(item => item && item.deleted !== true && acc.email && String(item.email || '').toLowerCase() === String(acc.email).toLowerCase());
+        if (!member || member.enabled === false) {
+          zxDevice.remove(acc.memberId); zxRefreshDeviceAccounts();
+          if (!zxDevice.list().length) setLoginMode('email');
+          return setLoginError('Yeh account band (disabled) ya hata diya gaya hai. Admin se rabta karein.');
+        }
+        zxDevice.patch(acc.memberId, { fails:0, lockUntil:0, user:member.user, role:member.role, lastLoginAt:new Date().toISOString() });
+        zxFinishLogin(member);
+        triggerToast(`Khush aamdeed ${member.user}!`, 'success');
       };
       const zxResolveEmailMember = (email, allowCreateMaster, plantName) => {
         const list = safeReadArray('neer_staff', []);
@@ -6197,6 +6416,7 @@
           if (result.member.enabled === false) { await A.signOut(zahiCloud.auth()); setLoginBusy(''); return setLoginError('Yeh account band (disabled) hai. Admin se rabta karein.'); }
           setLoginBusy('');
           zxFinishLogin(result.member);
+          zxAskPinSetup(result.member);
           triggerToast(result.createdMaster ? 'Master Admin ban gaya. Khush aamdeed!' : `Khush aamdeed ${result.member.user}!`, 'success');
           if (result.createdMaster) setTimeout(() => connectFirebaseAndSync(false), 1500);
         } catch (error) {
@@ -6225,38 +6445,60 @@
           if (zahiStorage.getItem('neer_fb_online') === 'true') connectFirebaseAndSync(false);
           if (currentUserRef.current) return;
           const { member } = zxResolveEmailMember(fbUser.email, false);
-          if (member && member.enabled !== false) zxFinishLogin(member);
+          if (!member || member.enabled === false) return;
+          if (zxDevice.find(member.id)?.pinHash) { setPinAccountId(member.id); setLoginMode('pin'); return; }
+          zxFinishLogin(member);
+          zxAskPinSetup(member);
         });
       }, []);
 
+      // Lock: keeps the cloud session, next open is just tap + PIN.
+      const zxBioLogin = async (acc) => {
+        try {
+          const bio = window.__zahiCap?.BiometricAuth;
+          if (!bio || !acc) return;
+          await bio.authenticate({ reason:'Zahi Water kholein', cancelTitle:'PIN se', allowDeviceCredential:false, androidTitle:'Fingerprint', androidSubtitle:String(acc.user || '').replace(/@.*/, '') });
+          zxLoginDeviceAccount(acc);
+        } catch (error) { /* cancelled */ }
+      };
+      const handleLock = () => {
+        recordActivity('Lock', 'Security', `${currentUser?.user || 'User'} locked the app`);
+        resetCounterSaleDraft();
+        setActiveTab('daily-checkin');
+        setPinAccountId(currentUser?.id || '');
+        setLoginMode('pin');
+        setCurrentUser(null);
+      };
+      // Full sign-out: removes this account from the device (email needed next time).
       const handleLogout = () => {
+        const hasPin = Boolean(zxDevice.find(currentUser?.id)?.pinHash);
+        if (hasPin) { handleLock(); return; }
         triggerConfirmModal(
           "Sign Out",
-          "Are you sure you want to log out?",
+          "Is device se sign out? Agli dafa email aur password chahiye hoga.",
           "info",
-          () => {
-            try { if (zahiCloud.available() && zahiCloud.auth().currentUser) zahiCloud.bundle().authModule.signOut(zahiCloud.auth()); } catch (error) { /* ignore */ }
-            recordActivity('Logout', 'Security', `${currentUser?.user || 'User'} signed out`);
-            resetCounterSaleDraft();
-            setActiveTab('daily-checkin');
-            setCurrentUser(null);
-            triggerToast("Logged out successfully!", "info");
-          }
+          () => zxFullSignOut()
         );
       };
+      const zxFullSignOut = () => {
+        try { if (zahiCloud.available() && zahiCloud.auth().currentUser) zahiCloud.bundle().authModule.signOut(zahiCloud.auth()); } catch (error) { /* ignore */ }
+        recordActivity('Logout', 'Security', `${currentUser?.user || 'User'} signed out`);
+        if (currentUser?.id) zxDevice.remove(currentUser.id);
+        zxRefreshDeviceAccounts();
+        resetCounterSaleDraft();
+        setActiveTab('daily-checkin');
+        setLoginMode(zxDevice.list().length ? 'pin' : 'email');
+        setCurrentUser(null);
+        triggerToast("Sign out ho gaya.", "info");
+      };
 
+      // Opens the "Din Band" summary; the actual close is zxDoDayClose().
       const handleTriggerDayClose = () => {
+        if (isStaffSession) return triggerToast('Din sirf Admin band kar sakta hai.', 'error');
+        setDayCloseOpen(true);
+      };
+      const zxDoDayClose = () => {
         const dayOrders = orders.filter(o => o?.date === checkinDate);
-        const unconfirmedRiders = buildRiderDayStats(checkinDate).filter(row => row.assigned > 0 && !row.handover);
-        const riderWarning = unconfirmedRiders.length > 0
-          ? ` Rider cash still needs verification: ${unconfirmedRiders.map(row => row.rider.name).join(', ')}. It will remain available in Staff & Rider Cash after closing.`
-          : '';
-
-        triggerConfirmModal(
-          "Confirm Daily Close",
-          `${dayOrders.length > 0 ? `${dayOrders.length} order(s) will move safely to history.` : 'No orders were entered; this empty day can still be closed.'}${riderWarning} Active business date will move to the next day.`,
-          "success",
-          () => {
             const existingKeys = new Set(archivedOrders.map(o => `${o?.date || ''}:${o?.id || ''}`));
             const newArchiveItems = dayOrders.filter(o => !existingKeys.has(`${o?.date || ''}:${o?.id || ''}`));
             const updatedArchived = [...archivedOrders, ...newArchiveItems];
@@ -6266,7 +6508,7 @@
             const priorClosings = safeReadArray('neer_day_closings', []);
             const dayClosing = { id:`DAY-${checkinDate}`, date:checkinDate, closedAt:new Date().toISOString(), closedBy:currentUser?.user || 'Admin', summary:closingSummary, locked:true };
             const updatedClosings = [...priorClosings.filter(row => row.date !== checkinDate), dayClosing];
-            
+
             setArchivedOrders(updatedArchived);
             setOrders(updatedOrders);
             setCheckinDate(nextDay);
@@ -6274,15 +6516,16 @@
             setRiderCashInputs({});
             setCheckinStates({});
             setSelectedRouteRiderId('');
-            
+
             zahiStorage.setItem('neer_checkin_date', nextDay);
             zahiStorage.setItem('neer_archived_orders', JSON.stringify(updatedArchived));
             zahiStorage.setItem('neer_orders', JSON.stringify(updatedOrders));
             zahiStorage.setItem('neer_day_closings', JSON.stringify(updatedClosings));
 
-            triggerToast(`Day closed. Active date moved to ${nextDay}.`, "success");
-          }
-        );
+            triggerToast(`Din band ho gaya. Ab ${nextDay} ki route sheet tayyar hai.`, "success");
+        setDayCloseOpen(false);
+        setZxShowAllDue(false);
+        setMOpenCard('');
       };
 
       const handleRevertDayClose = () => {
@@ -6302,7 +6545,7 @@
             const restored = previousDayArchived.filter(o => !activeKeys.has(`${o?.date || ''}:${o?.id || ''}`));
             const updatedOrders = [...orders, ...restored];
             const updatedArchived = archivedOrders.filter(o => o?.date !== previousDay);
-            
+
             setOrders(updatedOrders);
             setArchivedOrders(updatedArchived);
             setCheckinDate(previousDay);
@@ -6311,7 +6554,7 @@
             zahiStorage.setItem('neer_checkin_date', previousDay);
             zahiStorage.setItem('neer_orders', JSON.stringify(updatedOrders));
             zahiStorage.setItem('neer_archived_orders', JSON.stringify(updatedArchived));
-            
+
             triggerToast(`Day close reverted. Active date moved back to ${previousDay}.`, "success");
           }
         );
@@ -6782,7 +7025,7 @@
         setOrders(prev => prev.map(o => o?.customerId === activeCustomerToEdit.id ? { ...o, customerName: editCustomerName.trim() } : o).filter(Boolean));
         setArchivedOrders(prev => prev.map(o => o?.customerId === activeCustomerToEdit.id ? { ...o, customerName: editCustomerName.trim() } : o).filter(Boolean));
         setPayments(prev => prev.map(p => p?.customerId === activeCustomerToEdit.id ? { ...p, customerName: editCustomerName.trim() } : p).filter(Boolean));
-        
+
         setEditCustomerModalOpen(false);
         recordActivity('Customer edited', 'Customers', `${editCustomerName.trim()} - ${editCustomerPhone.trim()}`);
         triggerToast("Customer profile updated successfully!", "success");
@@ -6852,7 +7095,7 @@
           triggerToast("Recovery cannot exceed the customer's current outstanding dues.", "error");
           return;
         }
-        
+
         if (settlePaymentType === 'Cancelled') {
           setOrders(prev => prev.map(o => o.id === oId ? { ...o, status: 'Cancelled', paymentStatus: 'Cancelled', riderId: selectedRider.id, riderName: selectedRider.name, cancelledAt: new Date().toISOString() } : o));
           setSettleModalOpen(false);
@@ -6872,7 +7115,7 @@
           cashCollected: settlePaymentType === 'Received' ? billingValue : 0,
           recoveryCollected: recoveryAmount
         } : o));
-        
+
         if (customer) {
           setCustomers(prev => prev.map(c => {
             if (c.id === customer.id) {
@@ -7027,14 +7270,9 @@
             setLoginError("This staff account is disabled. Contact Admin.");
             return;
           }
-          resetCounterSaleDraft();
-          setActiveTab('dashboard');
-          setCurrentUser({ id:found.id, user: found.user, role: found.role, master: found.master === true, permissions:found.permissions || [] });
-          recordActivity('Login', 'Security', `${found.user} signed in`);
-          setLoginUser('');
-          setLoginPass('');
-          setLoginError('');
-          triggerToast(`Logged in successfully as ${found.user}!`, "success");
+          zxFinishLogin(found);
+          zxAskPinSetup(found);
+          triggerToast(`Khush aamdeed ${found.user}!`, "success");
         } else {
           setLoginError("Invalid Username ID or Password!");
         }
@@ -7043,7 +7281,7 @@
       const handleRevertOrder = (order) => {
         const customer = customers.find(c => c.id === order?.customerId);
         const product = products.find(p => p.id === order.product);
-        const billingValue = product ? product.retail * order.qty : 0;
+        const billingValue = order.totalBill !== undefined && order.totalBill !== null ? Number(order.totalBill) || 0 : (product ? (Number(order.rate) || product.retail) * order.qty : 0);
 
         triggerConfirmModal(
           "Revert Order Status",
@@ -7056,11 +7294,14 @@
               setCustomers(prev => prev.map(c => {
                 if (c.id === customer.id) {
                   const udhaarToDeduct = order.paymentStatus === 'Pending' ? billingValue : 0;
-                  const bottleAdjustment = order.product === 'prod-19l' ? order.qty : 0;
+                  const bottleAdjustment = order.product === 'prod-19l' ? (order.returnedEmpties !== undefined ? Number(order.qty) - Number(order.returnedEmpties) : order.qty) : 0;
+                  const wasPackage = String(order.paymentMethod || '') === 'Package';
                   return {
                     ...c,
-                    creditBalance: Math.max(0, c.creditBalance - udhaarToDeduct),
-                    emptyGallons: Math.max(0, c.emptyGallons - bottleAdjustment)
+                    creditBalance: (Number(c.creditBalance) || 0) - udhaarToDeduct,
+                    emptyGallons: Math.max(0, (Number(c.emptyGallons) || 0) - bottleAdjustment),
+                    ...(wasPackage ? { pkgBottles:(Number(c.pkgBottles) || 0) + (Number(order.qty) || 0) } : {}),
+                    updatedAt: new Date().toISOString()
                   };
                 }
                 return c;
@@ -7101,9 +7342,9 @@
         }
         try {
           setCloudBusy(true);
-          setCloudStatus('Manual two-way sync...');
+          setCloudStatus('Poora sync…');
           await syncLocalDataToFirestore('manual-sync-now');
-          const downloaded = await pullRemoteLiveRecordsOnce(cloudRuntimeRef.current.db, cloudRuntimeRef.current.modules);
+          const { downloaded } = await zxFullReconcile(cloudRuntimeRef.current.db, cloudRuntimeRef.current.modules, 'manual-full-sync');
           if (!cloudRuntimeRef.current.listenerUnsubscribe) startRealtimeCloudListeners(cloudRuntimeRef.current.db, cloudRuntimeRef.current.modules);
           const stamp = new Date().toISOString();
           zahiStorage.setItem('neer_fb_last_sync', stamp);
@@ -8069,10 +8310,112 @@
         companySettings?.phone ? `Rabta: ${companySettings.phone}` : '',
         'Shukriya!'
       ].filter(Boolean).join('\n');
+      const zxIsNative = () => Boolean(window.__zahiCap?.Capacitor?.isNativePlatform?.());
+      const zxOpenExternal = (url) => {
+        if (zxIsNative()) { window.location.href = url; return; }
+        window.open(url, '_blank');
+      };
       const zxSendWhatsApp = (phone, text) => {
         const number = zxPhoneIntl(phone);
         if (!number) return triggerToast('Is customer ka mobile number nahi hai.', 'error');
-        window.open(`https://wa.me/${number}?text=${encodeURIComponent(text)}`, '_blank');
+        zxOpenExternal(`https://wa.me/${number}?text=${encodeURIComponent(text)}`);
+      };
+      // Save a text file: PC → Save dialog, Android → share sheet, browser → download.
+      const zxSaveText = async (fileName, text, mime = 'text/csv') => {
+        try {
+          if (window.zahiNative?.saveBackupAs) {
+            const bytes = new TextEncoder().encode(text);
+            const result = await window.zahiNative.saveBackupAs(fileName, bytes);
+            if (result?.ok) triggerToast(`Save ho gaya: ${result.path}`, 'success');
+            else if (!result?.cancelled) triggerToast(`Save nahi hua: ${result?.error || ''}`, 'error');
+            return;
+          }
+          const cap = window.__zahiCap;
+          if (zxIsNative() && cap?.Filesystem) {
+            const written = await cap.Filesystem.writeFile({ path:fileName, data:text, directory:cap.Directory.Cache, encoding:cap.Encoding.UTF8 });
+            await cap.Share.share({ title:fileName, url:written.uri, dialogTitle:'File bhejein / save karein' });
+            return;
+          }
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(new Blob([text], { type:`${mime};charset=utf-8` }));
+          link.download = fileName;
+          document.body.appendChild(link); link.click(); link.remove();
+          setTimeout(() => URL.revokeObjectURL(link.href), 1500);
+        } catch (error) {
+          if (!String(error?.message || '').toLowerCase().includes('cancel')) triggerToast(`File nahi bani: ${error?.message || error}`, 'error');
+        }
+      };
+      const zxCsv = (rows) => '﻿' + rows.map(r => r.map(v => { const t = String(v ?? ''); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; }).join(',')).join('\r\n');
+      const zxExportCsv = (name, rows) => {
+        if (!zxFeat('export')) return triggerToast('Excel Export feature band hai (Settings → Features).', 'info');
+        if (!hasPermission('export') && isStaffSession) return triggerToast('Export ki permission nahi.', 'error');
+        zxSaveText(`${name}.csv`, zxCsv(rows));
+      };
+      // Last delivery date per customer (for "X din se nahi aaye").
+      const zxLastDeliveryMap = () => {
+        const map = {};
+        zxAllOrders().forEach(o => { if (o.status === 'Delivered' && o.customerId && String(o.date || '') > String(map[o.customerId] || '')) map[o.customerId] = o.date; });
+        return map;
+      };
+      const zxUdhaarMessage = (c) => [
+        `*${zxPlantName()}*`,
+        `Assalam o Alaikum ${c.name},`,
+        `Aap ke zimme baqi raqam: ${zxRs(Math.max(0, Number(c.creditBalance) || 0))}`,
+        Number(c.emptyGallons) > 0 ? `Khali bottles aap ke paas: ${Number(c.emptyGallons)}` : '',
+        'Meharbani farma kar ada kar dein. Shukriya!',
+        companySettings?.phone ? `Rabta: ${companySettings.phone}` : ''
+      ].filter(Boolean).join('\n');
+      const zxPackageMessage = (c) => [
+        `*${zxPlantName()}*`,
+        `Assalam o Alaikum ${c.name},`,
+        `Aap ke package mein ${Number(c.pkgBottles) || 0} bottle baqi hain.`,
+        'Naya package lene ke liye rabta karein. Shukriya!'
+      ].join('\n');
+      const zxStartRemind = (list, kind = 'udhaar') => {
+        const ids = list.filter(c => c.phone).map(c => c.id);
+        if (!ids.length) return triggerToast('In mein se kisi ka phone number nahi.', 'info');
+        setMRemind({ ids, idx:0, kind });
+      };
+      // Rider "Jama karwaya" (submitted) → Admin "Verify".
+      const zxRiderSubmit = (row, date) => {
+        const amount = Math.max(0, Number(row.cashInHand) || 0);
+        const stamp = new Date().toISOString();
+        setHandovers(prev => [...prev.filter(h => !(h.kind === 'rider-submit' && h.date === date && h.riderId === row.rider.id)), { id:`RS-${Date.now()}`, kind:'rider-submit', date, riderId:row.rider.id, riderName:row.rider.name, amount, submittedBy:currentUser?.user || '', submittedAt:stamp, createdAt:stamp, updatedAt:stamp }]);
+        recordActivity('Cash jama', 'Cash Sheet', `${row.rider.name}: ${zxRs(amount)}`);
+        triggerToast(`${row.rider.name}: ${zxRs(amount)} jama — ab Admin verify karega.`, 'success');
+      };
+      const zxRiderVerify = (row, date, amountText) => {
+        if (isStaffSession) return triggerToast('Verify sirf Admin karta hai.', 'error');
+        const received = Number(amountText);
+        if (!Number.isFinite(received) || received < 0) return triggerToast('Sahi raqam likhein.', 'error');
+        const stamp = new Date().toISOString();
+        setHandovers(prev => [...prev, { id:`RH-${Date.now()}`, kind:'rider', date, riderId:row.rider.id, riderName:row.rider.name, expectedCash:row.cashInHand, receivedCash:received, difference:received - row.cashInHand, assignedOrders:row.assigned, deliveredOrders:row.delivered, pendingOrders:row.pending, verifiedBy:currentUser?.user || '', verifiedAt:stamp, createdAt:stamp, updatedAt:stamp }]);
+        recordActivity('Cash verify', 'Cash Sheet', `${row.rider.name}: ${zxRs(received)}`);
+        triggerToast(`${row.rider.name} ka cash ${zxRs(received)} verify ho gaya.`, 'success');
+      };
+      // Customer settings saved from the Khata: schedule, own rates, package.
+      const zxSaveCustomerPatch = (c, patch, msg) => {
+        if (!hasPermission('edit-records') && isStaffSession) return triggerToast('Edit Records permission chahiye.', 'error');
+        const stamp = new Date().toISOString();
+        setCustomers(prev => prev.map(x => x.id === c.id ? { ...x, ...patch, updatedAt:stamp, syncStatus:'pending' } : x));
+        if (msg) triggerToast(msg, 'success');
+      };
+      const zxGivePackage = (c) => {
+        const bottles = Math.round(Number(zxPkgDraft.bottles) || 0);
+        const amount = Math.round(Number(zxPkgDraft.amount) || 0);
+        if (bottles <= 0 || amount < 0) return triggerToast('Bottles aur raqam likhein.', 'error');
+        const stamp = new Date().toISOString();
+        const previousBalance = Number(c.creditBalance) || 0;
+        const newBalance = calcLedgerBalance(previousBalance, 0, amount);
+        if (amount > 0) {
+          const paymentId = formatDepositSlipId(depositSlipCounter);
+          setPayments(prev => [...prev, { id:paymentId, recordNo:createSequenceId('REC', payments), customerId:c.id, customerName:c.name, customerPhone:c.phone || 'N/A', amount, date:checkinDate, time:formatReceiptTime(), createdAt:stamp, updatedAt:stamp, notes:`Package: ${bottles} bottle`, staff:currentUser?.user || '', collectionMode:zxPkgDraft.mode === 'Online' ? 'Online' : 'Counter Cash', paymentMethod:zxPkgDraft.mode === 'Online' ? 'Online' : 'Cash', collectionSource:zxPkgDraft.mode === 'Online' ? 'Online' : 'Counter', riderId:'', riderName:'', previousBalance, newBalance, packageBottles:bottles }]);
+          setDepositSlipCounter(prev => prev + 1);
+        }
+        setCustomers(prev => prev.map(x => x.id === c.id ? { ...x, creditBalance:newBalance, pkgBottles:(Number(x.pkgBottles) || 0) + bottles, pkgSince:checkinDate, updatedAt:stamp, syncStatus:'pending' } : x));
+        recordActivity('Package diya', 'Customers', `${c.name}: ${bottles} bottle / ${zxRs(amount)}`);
+        setZxPkgDraft({ bottles:'', amount:'', mode:'Cash' });
+        triggerToast(`${c.name} ko ${bottles} bottle ka package mil gaya.`, 'success');
       };
       const zxEscape = (value) => String(value ?? '').replace(/[&<>"]/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[ch]));
       const zxPrintHtml = (title, body) => {
@@ -8134,6 +8477,105 @@
         triggerToast('Master Admin ban gaya. Khush aamdeed!', 'success');
       };
 
+      // Phone width uses the V1.4 mobile screens; PC width maps them back to PC screens.
+      useEffect(() => {
+        const fit = () => {
+          if (window.innerWidth >= 1024 && String(activeTab).startsWith('m-')) {
+            setActiveTab({ 'm-aaj':'daily-checkin', 'm-register':'ledger', 'm-customers':'customers', 'm-cash':'staff-cash-handovers' }[activeTab] || 'dashboard');
+          }
+        };
+        fit();
+        window.addEventListener('resize', fit);
+        return () => window.removeEventListener('resize', fit);
+      }, [activeTab]);
+      // Fingerprint available on this phone?
+      useEffect(() => {
+        const bio = window.__zahiCap?.BiometricAuth;
+        if (!bio || !zxIsNative()) return;
+        bio.checkBiometry().then(r => setZxBioReady(Boolean(r?.isAvailable))).catch(() => setZxBioReady(false));
+      }, []);
+      // Rider logged in on his phone: pick him as today's rider.
+      useEffect(() => {
+        if (!currentUser || selectedRouteRiderId) return;
+        const me = String(currentUser.user || '').replace(/@.*/, '').trim().toLowerCase();
+        const match = activeRiders.find(r => String(r.name || '').trim().toLowerCase() === me);
+        if (match) setSelectedRouteRiderId(match.id);
+      }, [currentUser, activeRiders]);
+      // Android back button: close what is open, then go to Aaj, then minimise (never quits the app).
+      const zxBackRef = useRef({});
+      zxBackRef.current = { dayCloseOpen, khataCustomerId, mobileMoreOpen, activeTab, pinSetup, mRemind, zxFeaturesOpen, custFormOpen, loggedIn:Boolean(currentUser) };
+      useEffect(() => {
+        const cap = window.__zahiCap;
+        if (!cap?.App || !zxIsNative()) return undefined;
+        let handle = null;
+        cap.App.addListener('backButton', () => {
+          const st = zxBackRef.current;
+          if (st.mRemind) return setMRemind(null);
+          if (st.zxFeaturesOpen) return setZxFeaturesOpen(false);
+          if (st.dayCloseOpen) return setDayCloseOpen(false);
+          if (st.pinSetup) return setPinSetup(null);
+          if (st.khataCustomerId) return setKhataCustomerId('');
+          if (st.custFormOpen) return setCustFormOpen(false);
+          if (st.mobileMoreOpen) { setMobileMoreOpen(false); return setMobileEditScreens(false); }
+          if (st.loggedIn && st.activeTab !== 'm-aaj') return setActiveTab('m-aaj');
+          cap.App.minimizeApp().catch(() => {});
+        }).then(h => { handle = h; });
+        return () => { try { handle?.remove(); } catch (e) { /* ignore */ } };
+      }, []);
+
+      // PC keyboard: type the PIN with number keys, Backspace to erase.
+      useEffect(() => {
+        const active = pinSetup ? 'setup' : (!currentUser && loginMode === 'pin' && deviceAccounts.length) ? 'login' : '';
+        if (!active) return undefined;
+        const onKey = (e) => {
+          if (e.target?.tagName === 'INPUT') return;
+          const key = /^[0-9]$/.test(e.key) ? e.key : e.key === 'Backspace' ? 'del' : '';
+          if (!key) return;
+          e.preventDefault();
+          if (active === 'setup') zxPinSetupDigit(key); else zxPinLoginDigit(key);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      });
+
+      const zxKeypad = (onDigit, extraLeft = null) => (
+        <div className="zx-pin-pad">
+          {['1','2','3','4','5','6','7','8','9'].map(d => <button type="button" key={`k${d}`} onClick={() => onDigit(d)}>{d}</button>)}
+          {extraLeft || <span></span>}
+          <button type="button" onClick={() => onDigit('0')}>0</button>
+          <button type="button" className="is-del" onClick={() => onDigit('del')} aria-label="Mitayein"><i className="fa-solid fa-delete-left"></i></button>
+        </div>
+      );
+      const zxPinDots = (len) => <div className="zx-pin-dots">{Array.from({ length: ZX_PIN_LEN }).map((_, i) => <span key={`d${i}`} className={i < len ? 'is-on' : ''}></span>)}</div>;
+
+      if (!currentUser && loginMode === 'pin' && deviceAccounts.length) {
+        const sel = deviceAccounts.find(a => a.memberId === pinAccountId) || deviceAccounts[0];
+        const initials = (name) => String(name || 'ZW').replace(/@.*/, '').slice(0, 2).toUpperCase();
+        return (
+          <div className="zx-pin-screen">
+            <div className="zx-pin-top">
+              <div className="zx-pin-logo"><img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="" /></div>
+              <h1>{companySettings?.companyName || 'Neer Drinking Water'}</h1>
+              <p>Apna account chunein</p>
+            </div>
+            <div className="zx-pin-accounts">
+              {deviceAccounts.map(a => <button type="button" key={a.memberId} className={a.memberId === sel.memberId ? 'is-on' : ''} onClick={() => { setPinAccountId(a.memberId); setPinEntry(''); setLoginError(''); }}>
+                <span className="zx-pin-av">{initials(a.user)}</span><b>{String(a.user || '').replace(/@.*/, '')}</b><small>{a.master ? 'Master' : a.role}</small>
+              </button>)}
+              <button type="button" className="is-add" onClick={() => { setLoginMode('email'); setLoginError(''); setLoginUser(''); }}><span className="zx-pin-av">+</span><b>Doosra</b><small>account</small></button>
+            </div>
+            <div className="zx-pin-label">{String(sel.user || '').replace(/@.*/, '')} — apna 6 hindson ka PIN</div>
+            {zxPinDots(pinEntry.length)}
+            <div className="zx-pin-error">{pinBusy ? 'Check ho raha hai…' : loginError}</div>
+            {zxKeypad(zxPinLoginDigit, zxBioReady ? <button type="button" className="is-bio" onClick={() => zxBioLogin(sel)} aria-label="Fingerprint"><i className="fa-solid fa-fingerprint"></i></button> : null)}
+            <div className="zx-pin-foot">
+              <button type="button" onClick={() => { setLoginMode('email'); setLoginUser(sel.email || ''); setLoginError(''); }}>PIN bhool gaye? Email se login</button>
+              <span>Zahi Water Management · {APP_VERSION}</span>
+            </div>
+          </div>
+        );
+      }
+
       if (!currentUser) {
         const brandLogo = companySettings?.logo || 'vendor/neer-pos-logo.png';
         const inputCls = 'w-full px-4 py-3 border border-slate-200 rounded-xl text-sm bg-slate-50 focus:bg-white focus:border-sky-500 focus:ring-4 focus:ring-sky-100 outline-none transition';
@@ -8183,6 +8625,7 @@
                       {loginMode === 'create' ? <button type="button" onClick={()=>{setLoginMode('email');setLoginError('');}} className="text-sky-700">← Login pe wapas</button> : <button type="button" onClick={()=>{setLoginMode('create');setLoginError('');}} className="text-amber-700"><i className="fa-solid fa-crown mr-1"></i>Pehli dafa? Naya Master account</button>}
                       {loginMode !== 'create' && <button type="button" onClick={()=>handlePasswordResetEmail()} className="text-slate-500">Password bhool gaye?</button>}
                     </div>
+                    {deviceAccounts.length > 0 && <button type="button" onClick={()=>{setLoginMode('pin');setLoginError('');}} className="w-full mt-3 bg-teal-50 border border-teal-200 text-teal-800 font-black py-2.5 rounded-xl text-sm"><i className="fa-solid fa-key mr-2"></i>PIN se kholein</button>}
                     {hasMasterAccount && <button type="button" onClick={()=>{setLoginMode('local');setLoginError('');}} className="mt-3 text-[11px] font-bold text-slate-400">Offline / username login</button>}
                     {currentDeviceBlockReason&&<button type="button" onClick={registerThisDevice} className="w-full mt-3 bg-amber-500 text-white font-bold py-3 rounded-lg"><i className="fa-solid fa-computer mr-2"></i>Register This Device Again</button>}
                     {deviceRegistrationOpen&&<div className="mt-4 border border-sky-200 bg-sky-50 rounded-xl p-3 space-y-2"><input value={deviceRegistrationName} onChange={e=>setDeviceRegistrationName(e.target.value)} placeholder="Device Name" className="w-full border rounded-lg px-3 py-2 text-sm bg-white"/><select value={deviceRegistrationType} onChange={e=>setDeviceRegistrationType(e.target.value)} className="w-full border rounded-lg px-3 py-2 text-sm bg-white">{DEVICE_TYPES.map(type=><option key={type}>{type}</option>)}</select><select value={deviceRegistrationRole} onChange={e=>setDeviceRegistrationRole(e.target.value)} className="w-full border rounded-lg px-3 py-2 text-sm bg-white">{DEVICE_ROLES.map(role=><option key={role}>{role}</option>)}</select><button type="button" onClick={saveThisDeviceRegistration} className="w-full bg-emerald-600 text-white font-bold py-2.5 rounded-lg">Save / Register Device</button></div>}
@@ -8194,9 +8637,451 @@
         );
       }
 
+
+      // ===================== V1.4 MOBILE SCREENS (teal "Aaj" + "Register") =====================
+      const zmDateLabel = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString('en-GB', { weekday:'short', day:'numeric', month:'short' }); } catch (e) { return d; } };
+      const zmShortName = (u) => String(u || '').replace(/@.*/, '');
+      const zmOrderAmount = (o) => {
+        if (o.totalBill !== undefined && o.totalBill !== null && o.totalBill !== '') return Number(o.totalBill) || 0;
+        const p = products.find(x => x.id === o.product);
+        return (Number(o.rate) || Number(p?.retail) || 0) * (Number(o.qty) || 0);
+      };
+      const zmPayCode = (o) => {
+        if (o.status === 'Cancelled') return ['—', 'is-x', 'Cancel'];
+        const m = `${o.paymentMethod || ''} ${o.collectionMode || ''}`.toLowerCase();
+        if (m.includes('package')) return ['P', 'is-p', 'Package'];
+        if (m.includes('online')) return ['O', 'is-o', 'Online'];
+        if (String(o.paymentStatus) === 'Received') return ['C', 'is-c', 'Cash'];
+        return ['U', 'is-u', 'Udhaar'];
+      };
+      const zmHead = (sub, title, right = null) => (
+        <div className="zm-head">
+          <div className="zm-head-row"><div className="min-w-0"><div className="zm-head-sub">{sub}</div><h1>{title}</h1></div><div className="zm-head-right">{right}</div></div>
+        </div>
+      );
+      const zmSyncChip = () => {
+        const pending = getPendingSyncQueue().length;
+        const tone = !isCloudOnline ? 'is-off' : cloudError ? 'is-warn' : pending ? 'is-warn' : 'is-ok';
+        return <button type="button" className={`zm-chip-sync ${tone}`} onClick={() => setMobileMoreOpen(true)}><i className={`fa-solid ${cloudBusy ? 'fa-rotate fa-spin' : 'fa-circle'}`}></i>{!isCloudOnline ? 'Offline' : cloudError ? 'Rukawat' : pending ? `${pending} baqi` : 'Synced'}</button>;
+      };
+      const zmLockChip = () => <button type="button" className="zm-chip-white" onClick={handleLock}><i className="fa-solid fa-lock"></i>Lock</button>;
+      const zmStats = (items) => <div className="zm-stats" style={{ gridTemplateColumns:`repeat(${items.length}, minmax(0,1fr))` }}>{items.map(([label, value, tone]) => <div key={label}><span>{label}</span><b className={tone || ''}>{value}</b></div>)}</div>;
+      const zmNum = (n) => Math.round(Number(n) || 0).toLocaleString();
+
+      const renderMAaj = () => {
+        const today = getLocalISODate();
+        const stale = checkinDate < today;
+        const sum = businessCalculationEngine.summarizeRange(checkinDate, checkinDate);
+        const activeProducts = products.filter(product => (product.status || (product.active === false ? 'Inactive' : 'Active')) === 'Active');
+        const q = routeSearch.trim().toLowerCase();
+        const qDigits = q.replace(/\D/g, '');
+        const list = sortedRouteCustomers
+          .filter(c => routeView === 'all' || (routeView === 'done' ? c.isProcessed : !c.isProcessed))
+          .filter(c => !q || String(c.name || '').toLowerCase().includes(q) || String(c.address || '').toLowerCase().includes(q) || String(c.area || '').toLowerCase().includes(q) || (qDigits.length >= 3 && String(c.phone || '').replace(/\D/g, '').includes(qDigits)));
+        const doneCount = sortedRouteCustomers.filter(c => c.isProcessed).length;
+        const pendingCount = sortedRouteCustomers.length - doneCount;
+        const notDue = zxFeat('schedule') && !zxShowAllDue ? customers.filter(c => c.activeStatus && (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && !zxIsDue(c, checkinDate) && !processedOrdersMap[c.id]).length : 0;
+        const firstPending = list.find(c => !c.isProcessed && !pendingOrdersMap[c.id]);
+        const openId = mOpenCard || firstPending?.id || '';
+        const canCancel = currentUser?.role !== 'Staff';
+        const showMoney = canViewDashboardRevenue;
+        let n = 0;
+        return (
+          <div className="zm">
+            {zmHead(`${zmDateLabel(checkinDate)} · ${zmShortName(currentUser?.user)}`, 'Aaj ki List', <>{zmSyncChip()}{zmLockChip()}</>)}
+            {zmStats(showMoney ? [['Sale', zmNum(sum.netSales)], ['Cash', zmNum(sum.cashSales + sum.riderCashExpected), 'is-green'], ['Online', zmNum(sum.onlineSales), 'is-blue'], ['Udhaar', zmNum(sum.creditSales), 'is-amber']] : [['Baqi', pendingCount, 'is-amber'], ['Ho gaye', doneCount, 'is-green'], ['Kul', sortedRouteCustomers.length]])}
+            {stale && !isStaffSession && <div className="zm-alert is-amber"><i className="fa-solid fa-triangle-exclamation"></i><div><b>{zmDateLabel(checkinDate)} ka din band nahi hua</b><span>Aaj {zmDateLabel(today)} hai. Pehle pichla din band karein taa ke entries sahi tareekh par jayein.</span></div><button type="button" onClick={handleTriggerDayClose}>Din Band</button></div>}
+            {stale && isStaffSession && <div className="zm-alert is-amber"><i className="fa-solid fa-triangle-exclamation"></i><div><b>Tareekh {zmDateLabel(checkinDate)} par hai</b><span>Admin se kahein ke pichla din band kare.</span></div></div>}
+            <div className="zm-pad">
+              <div className="zm-row-chips">
+                {[['pending', `Baqi ${pendingCount}`], ['done', `Ho gaye ${doneCount}`], ['all', 'Sab']].map(([k, label]) => <button type="button" key={k} className={routeView === k ? 'is-on' : ''} onClick={() => setRouteView(k)}>{label}</button>)}
+              </div>
+              {routesList.length > 0 && <div className="zm-row-chips is-scroll">
+                {['All', ...routesList].map(route => <button type="button" key={route} className={selectedCheckinRoute === route ? 'is-on is-soft' : 'is-soft'} onClick={() => setSelectedCheckinRoute(route)}>{route === 'All' ? 'Tamam routes' : route}</button>)}
+              </div>}
+              <div className="zm-tools">
+                <div className="zm-search"><i className="fa-solid fa-magnifying-glass"></i><input value={routeSearch} onChange={e => setRouteSearch(e.target.value)} placeholder="Dhoondein — naam, phone, area…" /></div>
+                <select value={selectedRouteRiderId} onChange={e => setSelectedRouteRiderId(e.target.value)} className={`zm-rider ${selectedRouteRiderId ? '' : 'is-warn'}`}>
+                  <option value="">Rider?</option>
+                  {activeRiders.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+              </div>
+              {notDue > 0 && <button type="button" className="zm-note" onClick={() => setZxShowAllDue(true)}><i className="fa-solid fa-calendar-week"></i>{notDue} customers ki aaj baari nahi — <b>sab dikhayein</b></button>}
+              {zxShowAllDue && zxFeat('schedule') && <button type="button" className="zm-note" onClick={() => setZxShowAllDue(false)}><i className="fa-solid fa-calendar-check"></i>Sab dikh rahe hain — <b>sirf aaj ki baari</b></button>}
+              <div className="zm-list">
+                {list.map((c, idx) => {
+                  const config = { productId:'prod-19l', qty:1, returnedEmpties:1, ...(checkinStates[c.id] || {}) };
+                  const pendingOrder = pendingOrdersMap[c.id];
+                  const info = c.processedInfo;
+                  const done = c.isProcessed;
+                  const open = !done && !pendingOrder && openId === c.id;
+                  const rate = zxRateFor(c, config.productId);
+                  const pkg = zxFeat('package') ? Number(c.pkgBottles) || 0 : 0;
+                  if (!done) n += 1;
+                  const meta = [c.area, Number(c.creditBalance) > 0 ? `udhaar ${zxRs(c.creditBalance)}` : '', Number(c.emptyGallons) > 0 ? `${c.emptyGallons} khali` : '', pkg ? `package ${pkg}` : ''].filter(Boolean).join(' · ');
+                  return (
+                    <div key={c.id} className="zm-stop">
+                      <div className="zm-stop-rail"><span className={done ? 'is-done' : open ? 'is-now' : ''}>{done ? <i className="fa-solid fa-check"></i> : n}</span>{idx < list.length - 1 && <i></i>}</div>
+                      <div className={`zm-card ${open ? 'is-open' : ''} ${done ? 'is-done' : ''}`} onClick={() => !done && !pendingOrder && setMOpenCard(open ? '__none__' : c.id)}>
+                        <div className="zm-card-top"><b>{c.name}</b>{done ? <span className={`zm-tag ${zmPayCode({ ...info, paymentMethod:'' , status:info?.status }) && (info?.status === 'Cancelled' ? 'is-x' : 'is-c')}`}>{info?.status === 'Cancelled' ? 'Cancel' : `✓ ${zxRs(info?.totalBill !== undefined ? info.totalBill : rate * (Number(info?.qty) || 0))}`}</span> : pendingOrder ? <span className="zm-tag is-u">Dispatch</span> : <span className="zm-qty">{config.qty} bottle</span>}</div>
+                        <div className="zm-card-meta">{meta || c.address || '—'}{zxFeat('schedule') && c.schedule?.type && c.schedule.type !== 'daily' ? ` · ${zxScheduleText(c)}` : ''}</div>
+                        {pendingOrder && <button type="button" className="zm-btn is-amber mt-2" onClick={e => { e.stopPropagation(); startOrderSettlement(pendingOrder); }}>Settle karein ({products.find(p => p.id === pendingOrder.product)?.name} × {pendingOrder.qty})</button>}
+                        {done && <div className="zm-mini" onClick={e => e.stopPropagation()}>
+                          <span>{info?.qty} × {products.find(p => p.id === info?.product)?.name || ''}{info?.riderName ? ` · ${info.riderName}` : ''} · {info?.status === 'Cancelled' ? 'Cancel' : info?.paymentStatus === 'Received' ? 'Cash/Online' : 'Udhaar'}</span>
+                          <a href={getWhatsAppShareLink(c, info)} onClick={e => { e.preventDefault(); zxOpenExternal(getWhatsAppShareLink(c, info)); }}><i className="fa-brands fa-whatsapp"></i></a>
+                          {currentUser?.role === 'Admin' && <button type="button" title="Wapas" onClick={() => { const o = [...orders, ...archivedOrders].find(x => x?.customerId === c.id && x?.date === checkinDate); if (o) handleRevertOrder(o); }}><i className="fa-solid fa-rotate-left"></i></button>}
+                        </div>}
+                        {open && <div className="zm-open" onClick={e => e.stopPropagation()}>
+                          {activeProducts.length > 1 && <select value={config.productId} onChange={e => updateIndividualCheckinState(c.id, 'productId', e.target.value)} className="zm-select">{activeProducts.map(p => <option key={p.id} value={p.id}>{p.name} — {zxRs(zxRateFor(c, p.id))}</option>)}</select>}
+                          <div className="zm-steps">
+                            <div><span>Bottle</span><div className="zm-step"><button type="button" onClick={() => updateIndividualCheckinState(c.id, 'qty', Math.max(1, config.qty - 1))}>−</button><b>{config.qty}</b><button type="button" onClick={() => updateIndividualCheckinState(c.id, 'qty', config.qty + 1)}>+</button></div></div>
+                            {config.productId === 'prod-19l' && <div><span>Khali wapas</span><div className="zm-step"><button type="button" onClick={() => updateIndividualCheckinState(c.id, 'returnedEmpties', Math.max(0, config.returnedEmpties - 1))}>−</button><b>{config.returnedEmpties}</b><button type="button" onClick={() => updateIndividualCheckinState(c.id, 'returnedEmpties', config.returnedEmpties + 1)}>+</button></div></div>}
+                            <div className="zm-amount"><span>Raqam</span><b>{zxRs(rate * config.qty)}</b></div>
+                          </div>
+                          <div className="zm-pay">
+                            <button type="button" className="is-c" onClick={() => { handleInstantDeliveryConfirm(c, 'Received'); setMOpenCard(''); }}>Cash</button>
+                            <button type="button" className="is-o" onClick={() => { handleInstantDeliveryConfirm(c, 'Online'); setMOpenCard(''); }}>Online</button>
+                            <button type="button" className="is-u" onClick={() => { handleInstantDeliveryConfirm(c, 'Pending'); setMOpenCard(''); }}>Udhaar</button>
+                            {pkg > 0 && <button type="button" className="is-p" onClick={() => { handleInstantDeliveryConfirm(c, 'Package'); setMOpenCard(''); }}>Package</button>}
+                          </div>
+                          <div className="zm-links">
+                            {c.phone && <a href={`tel:${c.phone}`}><i className="fa-solid fa-phone"></i>Call</a>}
+                            {c.phone && <button type="button" onClick={() => zxSendWhatsApp(c.phone, `Assalam o Alaikum ${c.name}, ${zxPlantName()} — pani ki delivery aa rahi hai.`)}><i className="fa-brands fa-whatsapp"></i>WhatsApp</button>}
+                            <button type="button" onClick={() => zxOpenKhata(c)}><i className="fa-solid fa-book"></i>Khata</button>
+                            {canCancel && <button type="button" onClick={() => { handleInstantDeliveryConfirm(c, 'Cancelled'); setMOpenCard(''); }}><i className="fa-solid fa-ban"></i>Aaj nahi</button>}
+                          </div>
+                        </div>}
+                      </div>
+                    </div>
+                  );
+                })}
+                {!list.length && <div className="zm-empty"><i className={`fa-solid ${routeView === 'pending' && sortedRouteCustomers.length ? 'fa-circle-check' : 'fa-route'}`}></i>{routeView === 'pending' && sortedRouteCustomers.length ? 'Shabash! Saari deliveries ho gayin.' : q ? 'Is naam/number se koi nahi mila.' : 'Is route mein koi customer nahi.'}</div>}
+              </div>
+              {!isStaffSession && <button type="button" className="zm-btn is-dark mt-4" onClick={handleTriggerDayClose}><i className="fa-solid fa-moon mr-2"></i>Din Band Karein ({zmDateLabel(checkinDate)})</button>}
+            </div>
+          </div>
+        );
+      };
+
+      const renderMRegister = () => {
+        const date = mRegDate || checkinDate;
+        const all = zxAllOrders();
+        const dayOrders = all.filter(o => o.date === date && (o.status === 'Delivered' || o.status === 'Cancelled')).sort((a, b) => String(a.createdAt || a.assignedAt || '').localeCompare(String(b.createdAt || b.assignedAt || '')));
+        const sum = businessCalculationEngine.summarizeRange(date, date);
+        const ym = date.slice(0, 7);
+        const custName = (id, fallback) => customers.find(c => c.id === id)?.name || fallback || id;
+        const custDue = (id) => Number(customers.find(c => c.id === id)?.creditBalance) || 0;
+        const dayPays = payments.filter(p => p.date === date && p.deleted !== true);
+        const dayExp = [...expenses, ...fixedExpenses].filter(e => e.date === date && e.deleted !== true);
+        const tabs = [['roz', 'Roznamcha'], ['udhaar', 'Udhaar'], ['bill', 'Mahana Bill'], ...(zxFeat('profit') && !isStaffSession ? [['munafa', 'Munafa']] : [])];
+        const shift = (d) => { const next = shiftDateValue(date, d); if (next > checkinDate) return; setMRegDate(next); };
+        const dueList = customers.filter(c => c.deleted !== true && Number(c.creditBalance) > 0).sort((a, b) => Number(b.creditBalance) - Number(a.creditBalance));
+        const lastMap = zxLastDeliveryMap();
+        const monthRows = customers.filter(c => c.deleted !== true).map(c => ({ c, m:zxCustomerMonth(c.id, ym, all) })).filter(r => r.m.deliveries > 0).sort((a, b) => b.m.bill - a.m.bill);
+        const totals = dayOrders.filter(o => o.status === 'Delivered').reduce((t, o) => ({ btl:t.btl + (Number(o.qty) || 0), amt:t.amt + zmOrderAmount(o) }), { btl:0, amt:0 });
+        const exportNow = () => {
+          if (mRegTab === 'roz') zxExportCsv(`Roznamcha-${date}`, [['Tareekh','Customer','Bottle','Raqam','Payment','Rider','Baqi (ab)'], ...dayOrders.map(o => [date, custName(o.customerId, o.customerName), o.qty, zmOrderAmount(o), zmPayCode(o)[2], o.riderName || '', custDue(o.customerId)]), [], ['Wusooli'], ...dayPays.map(p => [date, p.customerName, '', p.amount, p.paymentMethod || p.collectionMode, p.riderName || '', '']), [], ['Kharche'], ...dayExp.map(e => [date, e.category || e.title || e.description || 'Kharcha', '', e.amount, '', '', ''])]);
+          else if (mRegTab === 'udhaar') zxExportCsv(`Udhaar-${date}`, [['Customer','Phone','Area','Udhaar','Khali bottle','Aakhri delivery'], ...dueList.map(c => [c.name, c.phone, c.area, c.creditBalance, c.emptyGallons || 0, lastMap[c.id] || ''])]);
+          else if (mRegTab === 'bill') zxExportCsv(`Mahana-Bill-${ym}`, [['Customer','Phone','Delivery','Bottle','Bill','Kul baqi'], ...monthRows.map(r => [r.c.name, r.c.phone, r.m.deliveries, r.m.bottles, r.m.bill, r.c.creditBalance])]);
+          else { const days = Array.from({ length:30 }, (_, i) => shiftDateValue(date, -i)).reverse(); zxExportCsv(`Munafa-${ym}`, [['Tareekh','Sale','Laagat','Kharche','Munafa'], ...days.map(d => { const x = businessCalculationEngine.summarizeRange(d, d); return [d, Math.round(x.netSales), Math.round(x.totalCost), Math.round(x.expenses), Math.round(x.netProfit)]; })]); }
+        };
+        return (
+          <div className="zm">
+            {zmHead(`Register · ${zmDateLabel(date)}`, 'Register', <>{zxFeat('export') && <button type="button" className="zm-chip-white" onClick={exportNow}><i className="fa-solid fa-file-excel"></i>Excel</button>}</>)}
+            <div className="zm-seg">{tabs.map(([k, label]) => <button type="button" key={k} className={mRegTab === k ? 'is-on' : ''} onClick={() => setMRegTab(k)}>{label}</button>)}</div>
+            <div className="zm-pad">
+              {(mRegTab === 'roz' || mRegTab === 'munafa') && <div className="zm-datebar"><button type="button" onClick={() => shift(-1)}><i className="fa-solid fa-chevron-left"></i></button><input type="date" value={date} max={checkinDate} onChange={e => e.target.value && setMRegDate(e.target.value > checkinDate ? checkinDate : e.target.value)} /><button type="button" disabled={date >= checkinDate} onClick={() => shift(1)}><i className="fa-solid fa-chevron-right"></i></button></div>}
+              {mRegTab === 'roz' && <>
+                <div className="zm-ledger">
+                  <div className="zm-ledger-sum">{[['SALE', sum.netSales, ''], ['CASH', sum.cashSales + sum.riderCashExpected, 'is-green'], ['ONLINE', sum.onlineSales, 'is-blue'], ['UDHAAR', sum.creditSales, 'is-amber']].map(([l, v, t]) => <div key={l}><span>{l}</span><b className={t}>{zmNum(v)}</b></div>)}</div>
+                  <div className="zm-lrow is-head"><span>Customer</span><span>Btl</span><span>Raqam</span><span>·</span><span>Baqi</span></div>
+                  {dayOrders.map(o => { const [code, tone] = zmPayCode(o); const due = custDue(o.customerId); return <div key={o.id} className={`zm-lrow ${o.status === 'Cancelled' ? 'is-off' : ''}`} onClick={() => { const c = customers.find(x => x.id === o.customerId); if (c) zxOpenKhata(c); }}><span className="zm-lname">{custName(o.customerId, o.customerName)}</span><span>{o.qty}</span><span>{zmNum(zmOrderAmount(o))}</span><span><i className={`zm-code ${tone}`}>{code}</i></span><span className={due > 0 ? 'is-amber' : ''}>{zmNum(due)}</span></div>; })}
+                  {!dayOrders.length && <div className="zm-empty is-small">Is din koi delivery nahi</div>}
+                  <div className="zm-lrow is-total"><span>Total ({dayOrders.filter(o => o.status === 'Delivered').length})</span><span>{totals.btl}</span><span>{zmNum(totals.amt)}</span><span></span><span></span></div>
+                </div>
+                <div className="zm-legend"><span><i className="zm-code is-c">C</i>Cash</span><span><i className="zm-code is-o">O</i>Online</span><span><i className="zm-code is-u">U</i>Udhaar</span>{zxFeat('package') && <span><i className="zm-code is-p">P</i>Package</span>}</div>
+                {dayPays.length > 0 && <div className="zm-box"><h3>Wusooli (payments)</h3>{dayPays.map(p => <div key={p.id} className="zm-line"><span>{p.customerName}<small>{p.paymentMethod || p.collectionMode}{p.riderName ? ` · ${p.riderName}` : ''}{p.packageBottles ? ` · package ${p.packageBottles}` : ''}</small></span><b className="is-green">{zxRs(p.amount)}</b></div>)}<div className="zm-line is-total"><span>Kul wusooli</span><b>{zxRs(dayPays.reduce((t, p) => t + (Number(p.amount) || 0), 0))}</b></div></div>}
+                {dayExp.length > 0 && !isStaffSession && <div className="zm-box"><h3>Kharche</h3>{dayExp.map(e => <div key={e.id} className="zm-line"><span>{e.category || e.title || e.description || 'Kharcha'}<small>{e.notes || e.paymentMethod || ''}</small></span><b className="is-red">{zxRs(e.amount)}</b></div>)}<div className="zm-line is-total"><span>Kul kharche</span><b>{zxRs(sum.expenses)}</b></div></div>}
+                {zxFeat('profit') && !isStaffSession && <div className="zm-profit"><span>Is din ka munafa</span><b className={sum.netProfit < 0 ? 'is-red' : 'is-green'}>{zxRs(sum.netProfit)}</b></div>}
+              </>}
+              {mRegTab === 'udhaar' && <>
+                <div className="zm-box"><div className="zm-line is-total"><span>{dueList.length} customers ka kul udhaar</span><b className="is-amber">{zxRs(dueList.reduce((t, c) => t + Number(c.creditBalance), 0))}</b></div>
+                  {zxFeat('udhaarReminder') && dueList.length > 0 && <button type="button" className="zm-btn is-wa mt-2" onClick={() => zxStartRemind(dueList, 'udhaar')}><i className="fa-brands fa-whatsapp mr-2"></i>Sab ko yaad-dihani ({dueList.filter(c => c.phone).length})</button>}</div>
+                <div className="zm-ledger">
+                  <div className="zm-lrow is-head is-3"><span>Customer</span><span>Aakhri</span><span>Udhaar</span></div>
+                  {dueList.map(c => <div key={c.id} className="zm-lrow is-3" onClick={() => zxOpenKhata(c)}><span className="zm-lname">{c.name}<small>{c.area || ''}</small></span><span className="zm-muted">{lastMap[c.id] ? `${zxDaysBetween(lastMap[c.id], checkinDate)} din` : '—'}</span><span className="is-amber">{zmNum(c.creditBalance)}</span></div>)}
+                  {!dueList.length && <div className="zm-empty is-small">Kisi ka udhaar nahi 🎉</div>}
+                </div>
+              </>}
+              {mRegTab === 'bill' && <>
+                <div className="zm-box"><div className="zm-line is-total"><span>{zxMonthLabel(ym)} · {monthRows.length} customers</span><b>{zxRs(monthRows.reduce((t, r) => t + r.m.bill, 0))}</b></div>
+                  {canOpenTab('monthly-bill') && <button type="button" className="zm-btn is-soft mt-2" onClick={() => openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'monthly-bill'))}><i className="fa-solid fa-file-invoice mr-2"></i>Poora Mahana Bill (print)</button>}</div>
+                <div className="zm-ledger">
+                  <div className="zm-lrow is-head is-4"><span>Customer</span><span>Btl</span><span>Bill</span><span></span></div>
+                  {monthRows.map(r => <div key={r.c.id} className="zm-lrow is-4"><span className="zm-lname" onClick={() => zxOpenKhata(r.c)}>{r.c.name}</span><span>{r.m.bottles}</span><span>{zmNum(r.m.bill)}</span><span>{r.c.phone && <button type="button" className="zm-wa" onClick={() => zxSendWhatsApp(r.c.phone, zxBillMessage(r.c, ym, r.m))}><i className="fa-brands fa-whatsapp"></i></button>}</span></div>)}
+                  {!monthRows.length && <div className="zm-empty is-small">Is mahine abhi koi delivery nahi</div>}
+                </div>
+              </>}
+              {mRegTab === 'munafa' && (() => {
+                const month = businessCalculationEngine.summarizeRange(`${ym}-01`, date);
+                const days = Array.from({ length:7 }, (_, i) => shiftDateValue(date, -i));
+                return <>
+                  <div className="zm-box">
+                    <h3>{zmDateLabel(date)}</h3>
+                    {[['Sale', sum.netSales, ''], ['Maal ki laagat', -sum.totalCost, 'is-red'], ['Kharche', -sum.expenses, 'is-red']].map(([l, v, t]) => <div key={l} className="zm-line"><span>{l}</span><b className={t}>{zxRs(v)}</b></div>)}
+                    <div className="zm-line is-total"><span>Munafa</span><b className={sum.netProfit < 0 ? 'is-red' : 'is-green'}>{zxRs(sum.netProfit)}</b></div>
+                  </div>
+                  <div className="zm-box">
+                    <h3>{zxMonthLabel(ym)} (ab tak)</h3>
+                    {[['Sale', month.netSales, ''], ['Maal ki laagat', -month.totalCost, 'is-red'], ['Kharche', -month.expenses, 'is-red']].map(([l, v, t]) => <div key={l} className="zm-line"><span>{l}</span><b className={t}>{zxRs(v)}</b></div>)}
+                    <div className="zm-line is-total"><span>Mahane ka munafa</span><b className={month.netProfit < 0 ? 'is-red' : 'is-green'}>{zxRs(month.netProfit)}</b></div>
+                  </div>
+                  <div className="zm-box"><h3>Pichle 7 din</h3>{days.map(d => { const x = businessCalculationEngine.summarizeRange(d, d); const max = Math.max(1, ...days.map(dd => Math.abs(businessCalculationEngine.summarizeRange(dd, dd).netProfit))); return <div key={d} className="zm-bar"><span>{zmDateLabel(d)}</span><i><em className={x.netProfit < 0 ? 'is-neg' : ''} style={{ width:`${Math.round(Math.abs(x.netProfit) / max * 100)}%` }}></em></i><b className={x.netProfit < 0 ? 'is-red' : ''}>{zmNum(x.netProfit)}</b></div>; })}</div>
+                  {products.some(p => !Number(p.cost) && !Number(p.costPrice) && !Number(p.unitCost)) && <p className="zm-hint">Note: jin products ki laagat (cost) Product Catalog mein nahi likhi, un ka munafa poori sale samjha gaya hai.</p>}
+                </>;
+              })()}
+            </div>
+          </div>
+        );
+      };
+
+      // "udhaar 1000 se zyada", "bottle 3+", "15 din", names, phone, area — all in one search box.
+      const zmParseSmart = (text) => {
+        let t = ` ${String(text || '').toLowerCase()} `;
+        const rules = {};
+        const take = (re, fn) => { const m = t.match(re); if (m) { fn(m); t = t.replace(m[0], ' '); } };
+        take(/(udhaa?r|udhar|baqi|baki|due)\s*(?:>|se zyada|zyada|above|more than|over|se upar)?\s*(\d+)\s*(?:\+|se zyada|se upar|zyada)?/, m => { rules.minDue = Number(m[2]); });
+        take(/(?:>\s*)?(\d+)\s*(?:\+|se zyada)?\s*(?:se zyada\s*)?(udhaa?r|udhar|baqi)/, m => { rules.minDue = Number(m[1]); });
+        take(/(bottle|botal|khali|jar|gallon)s?\s*(\d+)\s*(?:\+|se zyada|zyada)?/, m => { rules.minJars = Number(m[2]); });
+        take(/(\d+)\s*\+?\s*(bottle|botal|khali|jar|gallon)s?/, m => { rules.minJars = Number(m[1]); });
+        take(/(\d+)\s*din/, m => { rules.minDays = Number(m[1]); });
+        take(/\b(udhaa?r|udhar|baqi)\b/, () => { if (rules.minDue === undefined) rules.minDue = 1; });
+        take(/\b(khali|bottle|botal)\b/, () => { if (rules.minJars === undefined) rules.minJars = 1; });
+        rules.words = t.split(/\s+/).filter(w => w && !['se','ka','ki','ke','wale','walay','jin','customer','customers','nahi','aaye','aya','aye','zyada','aur','and'].includes(w));
+        return rules;
+      };
+      const renderMCustomers = () => {
+        const lastMap = zxLastDeliveryMap();
+        const daysSince = (c) => lastMap[c.id] ? zxDaysBetween(lastMap[c.id], checkinDate) : 999;
+        const limit = Math.max(1, Number(companySettings?.bottleAlertLimit) || 5);
+        const base = customers.filter(c => c.deleted !== true);
+        const isAlert = (c) => (Number(c.emptyGallons) || 0) >= limit || ((Number(c.emptyGallons) || 0) > 0 && daysSince(c) >= 15);
+        const filters = [
+          ['all', 'Sab', base.length],
+          ['due', 'Udhaar', base.filter(c => Number(c.creditBalance) > 0).length],
+          ['jars', 'Khali', base.filter(c => Number(c.emptyGallons) > 0).length],
+          ['late', '15 din se nahi aaye', base.filter(c => c.activeStatus && daysSince(c) >= 15).length],
+          ...(zxFeat('bottleAlert') ? [['alert', 'Bottle alert', base.filter(isAlert).length]] : []),
+          ...(zxFeat('package') ? [['pkg', 'Package', base.filter(c => Number(c.pkgBottles) > 0).length]] : []),
+          ['off', 'Band', base.filter(c => !c.activeStatus).length]
+        ];
+        const rules = zmParseSmart(mCustSearch);
+        const understood = [rules.minDue !== undefined ? `udhaar ≥ Rs ${rules.minDue.toLocaleString()}` : '', rules.minJars !== undefined ? `khali bottle ≥ ${rules.minJars}` : '', rules.minDays !== undefined ? `${rules.minDays}+ din se delivery nahi` : '', rules.words.length ? `"${rules.words.join(' ')}"` : ''].filter(Boolean);
+        let list = base.filter(c => {
+          if (mCustFilter === 'due' && !(Number(c.creditBalance) > 0)) return false;
+          if (mCustFilter === 'jars' && !(Number(c.emptyGallons) > 0)) return false;
+          if (mCustFilter === 'late' && !(c.activeStatus && daysSince(c) >= 15)) return false;
+          if (mCustFilter === 'alert' && !isAlert(c)) return false;
+          if (mCustFilter === 'pkg' && !(Number(c.pkgBottles) > 0)) return false;
+          if (mCustFilter === 'off' && c.activeStatus) return false;
+          if (rules.minDue !== undefined && !((Number(c.creditBalance) || 0) >= rules.minDue)) return false;
+          if (rules.minJars !== undefined && !((Number(c.emptyGallons) || 0) >= rules.minJars)) return false;
+          if (rules.minDays !== undefined && !(daysSince(c) >= rules.minDays)) return false;
+          if (rules.words.length) {
+            const hay = `${c.name || ''} ${c.area || ''} ${c.address || ''} ${c.id || ''}`.toLowerCase();
+            const digits = String(c.phone || '').replace(/\D/g, '');
+            if (!rules.words.every(w => hay.includes(w) || (/^\d{3,}$/.test(w) && digits.includes(w)))) return false;
+          }
+          return true;
+        });
+        const sortBy = mCustFilter === 'due' || rules.minDue !== undefined ? (a, b) => Number(b.creditBalance) - Number(a.creditBalance)
+          : mCustFilter === 'jars' || mCustFilter === 'alert' || rules.minJars !== undefined ? (a, b) => Number(b.emptyGallons) - Number(a.emptyGallons)
+          : mCustFilter === 'late' || rules.minDays !== undefined ? (a, b) => daysSince(b) - daysSince(a)
+          : mCustFilter === 'pkg' ? (a, b) => Number(a.pkgBottles) - Number(b.pkgBottles)
+          : (a, b) => String(a.name || '').localeCompare(String(b.name || ''));
+        list = list.sort(sortBy);
+        const shown = list.slice(0, 150);
+        const totalDue = list.reduce((t, c) => t + Math.max(0, Number(c.creditBalance) || 0), 0);
+        const totalJars = list.reduce((t, c) => t + Math.max(0, Number(c.emptyGallons) || 0), 0);
+        return (
+          <div className="zm">
+            {zmHead(`${base.length} customers`, 'Customers', <>{canOpenTab('customers') && <button type="button" className="zm-chip-white" onClick={() => { openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'customers')); setCustFormOpen(true); }}><i className="fa-solid fa-plus"></i>Naya</button>}</>)}
+            <div className="zm-bigsearch"><i className="fa-solid fa-wand-magic-sparkles"></i><input value={mCustSearch} onChange={e => setMCustSearch(e.target.value)} placeholder='Likhein: "udhaar 1000 se zyada", "bottle 3+", "15 din", naam…' />{mCustSearch && <button type="button" onClick={() => setMCustSearch('')}><i className="fa-solid fa-xmark"></i></button>}</div>
+            <div className="zm-pad">
+              {understood.length > 0 && <div className="zm-understood"><i className="fa-solid fa-check"></i>Samajh gaya: {understood.join(' · ')} — <b>{list.length} mile</b></div>}
+              <div className="zm-row-chips is-scroll">{filters.map(([k, label, count]) => <button type="button" key={k} className={mCustFilter === k ? (k === 'due' ? 'is-on is-amber' : 'is-on') : ''} onClick={() => setMCustFilter(k)}>{label} <small>{count}</small></button>)}</div>
+              <div className="zm-sumline"><span>{list.length} customers</span><span>Udhaar <b className="is-amber">{zxRs(totalDue)}</b></span><span>Khali <b>{totalJars}</b></span></div>
+              {(mCustFilter === 'due' || rules.minDue !== undefined) && zxFeat('udhaarReminder') && list.some(c => Number(c.creditBalance) > 0) && <button type="button" className="zm-btn is-wa mb-2" onClick={() => zxStartRemind(list.filter(c => Number(c.creditBalance) > 0), 'udhaar')}><i className="fa-brands fa-whatsapp mr-2"></i>In sab ko yaad-dihani ({list.filter(c => Number(c.creditBalance) > 0 && c.phone).length})</button>}
+              {mCustFilter === 'pkg' && zxFeat('udhaarReminder') && list.some(c => Number(c.pkgBottles) <= 3) && <button type="button" className="zm-btn is-wa mb-2" onClick={() => zxStartRemind(list.filter(c => Number(c.pkgBottles) <= 3), 'package')}><i className="fa-brands fa-whatsapp mr-2"></i>Package khatam hone wale ({list.filter(c => Number(c.pkgBottles) <= 3).length})</button>}
+              <div className="zm-clist">
+                {shown.map(c => { const d = daysSince(c); const due = Number(c.creditBalance) || 0; return (
+                  <div key={c.id} className={`zm-ccard ${c.activeStatus ? '' : 'is-off'}`}>
+                    <div className="zm-ccard-top" onClick={() => zxOpenKhata(c)}>
+                      <span className="zm-av">{String(c.name || '?').slice(0, 2)}</span>
+                      <div className="min-w-0 flex-1"><b>{c.name}</b><small>{[c.area, Number(c.emptyGallons) > 0 ? `${c.emptyGallons} khali` : '', d === 999 ? 'kabhi nahi aaye' : d === 0 ? 'aaj' : `${d} din pehle`, zxFeat('package') && Number(c.pkgBottles) > 0 ? `package ${c.pkgBottles}` : ''].filter(Boolean).join(' · ')}</small></div>
+                      <div className="zm-ccard-amt">{due > 0 ? <><small>Udhaar</small><b className="is-amber">{zxRs(due)}</b></> : due < 0 ? <><small>Advance</small><b className="is-green">{zxRs(-due)}</b></> : <small className="is-green">Saaf</small>}</div>
+                    </div>
+                    <div className="zm-ccard-act">
+                      {c.phone && <a href={`tel:${c.phone}`}><i className="fa-solid fa-phone"></i></a>}
+                      {c.phone && due > 0 && zxFeat('udhaarReminder') && <button type="button" className="is-wa" onClick={() => zxSendWhatsApp(c.phone, zxUdhaarMessage(c))}><i className="fa-brands fa-whatsapp"></i>Yaad-dihani</button>}
+                      {c.phone && !(due > 0 && zxFeat('udhaarReminder')) && <button type="button" className="is-wa" onClick={() => zxSendWhatsApp(c.phone, zxBillMessage(c, checkinDate.slice(0, 7), zxCustomerMonth(c.id, checkinDate.slice(0, 7))))}><i className="fa-brands fa-whatsapp"></i>Hisaab</button>}
+                      <button type="button" onClick={() => zxOpenKhata(c)}><i className="fa-solid fa-book"></i>Khata</button>
+                    </div>
+                  </div>
+                ); })}
+                {list.length > shown.length && <div className="zm-empty is-small">Aur {list.length - shown.length} — search se chhota karein</div>}
+                {!list.length && <div className="zm-empty"><i className="fa-solid fa-user-slash"></i>Koi customer nahi mila</div>}
+              </div>
+              {zxFeat('export') && <button type="button" className="zm-btn is-soft mt-3" onClick={() => zxExportCsv(`Customers-${checkinDate}`, [['ID','Naam','Phone','Area','Address','Udhaar','Khali bottle','Guarantee','Package bottle','Aakhri delivery','Schedule','Active'], ...list.map(c => [c.id, c.name, c.phone, c.area, c.address, c.creditBalance, c.emptyGallons || 0, c.securityDeposit || 0, c.pkgBottles || 0, lastMap[c.id] || '', zxScheduleText(c), c.activeStatus ? 'Haan' : 'Nahi'])])}><i className="fa-solid fa-file-excel mr-2"></i>Yeh list Excel mein</button>}
+            </div>
+          </div>
+        );
+      };
+
+      const renderMCash = () => {
+        const date = checkinDate;
+        const sum = businessCalculationEngine.summarizeRange(date, date);
+        const riderRows = businessCalculationEngine.riderDayStats(date);
+        const submits = handovers.filter(h => h.kind === 'rider-submit' && h.date === date && h.deleted !== true);
+        const rows = riderRows.filter(r => r.assigned > 0 || r.cashInHand > 0 || r.handover || submits.some(sb => sb.riderId === r.rider.id));
+        const stageOf = (r) => r.handover ? 2 : submits.some(sb => sb.riderId === r.rider.id) ? 1 : 0;
+        const subOf = (r) => submits.find(sb => sb.riderId === r.rider.id);
+        const haath = rows.filter(r => stageOf(r) === 0).reduce((t, r) => t + Math.max(0, r.cashInHand), 0);
+        const jama = rows.filter(r => stageOf(r) === 1).reduce((t, r) => t + (Number(subOf(r)?.amount) || 0), 0);
+        const verified = rows.filter(r => stageOf(r) === 2).reduce((t, r) => t + (Number(r.receivedCash) || 0), 0);
+        const counter = sum.counterCash + sum.cashRecovery;
+        const cashAll = sum.cashSales + sum.riderCashExpected;
+        const totalSplit = Math.max(1, cashAll + sum.onlineSales + sum.creditSales);
+        const ym = date.slice(0, 7);
+        const perBottle = Number(companySettings?.riderPerBottle) || 0;
+        const monthOrders = zxAllOrders().filter(o => String(o.date || '').startsWith(ym) && o.status === 'Delivered' && o.riderId);
+        const riderMonth = activeRiders.map(r => { const list = monthOrders.filter(o => o.riderId === r.id); const bottles = list.reduce((t, o) => t + (Number(o.qty) || 0), 0); const cash = list.filter(o => o.paymentStatus === 'Received' && !String(o.paymentMethod || '').toLowerCase().includes('online')).reduce((t, o) => t + zmOrderAmount(o), 0); return { r, deliveries:list.length, bottles, cash, commission:bottles * perBottle }; }).filter(x => x.deliveries > 0);
+        const todayRider = (r) => { const list = zxAllOrders().filter(o => o.date === date && o.riderId === r.rider.id && o.status === 'Delivered'); return { homes:list.length, bottles:list.reduce((t, o) => t + (Number(o.qty) || 0), 0) }; };
+        return (
+          <div className="zm">
+            {zmHead(`Cash Sheet · ${zmDateLabel(date)}`, 'Kis ke paas kitna', null)}
+            {zmStats([['Haath mein', zmNum(haath), 'is-amber'], ['Jama hua', zmNum(jama), 'is-blue'], ['Verify', zmNum(verified), 'is-green']])}
+            <div className="zm-pad">
+              {canViewDashboardRevenue && <div className="zm-box">
+                <h3>Aaj ki sale ka hisaab</h3>
+                <div className="zm-split"><i style={{ width:`${cashAll / totalSplit * 100}%` }} className="is-c"></i><i style={{ width:`${sum.onlineSales / totalSplit * 100}%` }} className="is-o"></i><i style={{ width:`${sum.creditSales / totalSplit * 100}%` }} className="is-u"></i></div>
+                <div className="zm-split-legend"><span className="is-green">Cash {zmNum(cashAll)}</span><span className="is-blue">Online {zmNum(sum.onlineSales)}</span><span className="is-amber">Udhaar {zmNum(sum.creditSales)}</span></div>
+              </div>}
+              <div className="zm-subhead">Har banday ka cash</div>
+              {rows.map(r => { const st = stageOf(r); const sb = subOf(r); const tr = todayRider(r); const draft = zxVerifyDraft[r.rider.id] ?? String(sb?.amount ?? Math.max(0, r.cashInHand)); return (
+                <div key={r.rider.id} className="zm-person">
+                  <div className="zm-person-top"><span className="zm-av">{String(r.rider.name || '?').slice(0, 2)}</span><div className="flex-1 min-w-0"><b>{r.rider.name}</b><small>Rider · {tr.homes} ghar · {tr.bottles} bottle{r.creditAmount > 0 ? ` · udhaar ${zmNum(r.creditAmount)}` : ''}</small></div><b className="zm-person-amt">{zxRs(st === 2 ? r.receivedCash : st === 1 ? sb.amount : r.cashInHand)}</b></div>
+                  <div className="zm-stages">{['Haath mein', 'Jama', 'Verify'].map((t, i) => <span key={t} className={i <= st ? 'is-on' : ''}>{t}</span>)}</div>
+                  {st === 0 && <button type="button" className="zm-btn is-amber mt-2" onClick={() => zxRiderSubmit(r, date)}>Jama karwaya ({zxRs(Math.max(0, r.cashInHand))})</button>}
+                  {st === 1 && !isStaffSession && <div className="zm-verify"><input type="number" inputMode="numeric" value={draft} onChange={e => setZxVerifyDraft(p => ({ ...p, [r.rider.id]:e.target.value }))} /><button type="button" onClick={() => zxRiderVerify(r, date, draft)}>Verify — mil gaya</button></div>}
+                  {st === 1 && isStaffSession && <p className="zm-hint">Admin ke verify ka intezar…</p>}
+                  {st === 2 && r.difference !== 0 && r.difference !== null && <p className={`zm-hint ${r.difference < 0 ? 'is-red' : ''}`}>Farq: {zxRs(r.difference)}</p>}
+                </div>
+              ); })}
+              {!rows.length && <div className="zm-empty is-small">Aaj kisi rider ke paas cash nahi</div>}
+              {!isStaffSession && <div className="zm-person">
+                <div className="zm-person-top"><span className="zm-av is-dark"><i className="fa-solid fa-store"></i></span><div className="flex-1"><b>Counter / Office</b><small>Counter sale + wusooli (cash)</small></div><b className="zm-person-amt">{zxRs(counter)}</b></div>
+              </div>}
+              {zxFeat('riderReport') && !isStaffSession && <div className="zm-box">
+                <h3>Rider Report · {zxMonthLabel(ym)}</h3>
+                <div className="zm-lrow is-head is-5"><span>Rider</span><span>Ghar</span><span>Btl</span><span>Cash</span><span>Comm.</span></div>
+                {riderMonth.map(x => <div key={x.r.id} className="zm-lrow is-5"><span className="zm-lname">{x.r.name}</span><span>{x.deliveries}</span><span>{x.bottles}</span><span>{zmNum(x.cash)}</span><span className="is-green">{zmNum(x.commission)}</span></div>)}
+                {!riderMonth.length && <div className="zm-empty is-small">Is mahine abhi koi rider delivery nahi</div>}
+                <div className="zm-inline"><span>Commission fi bottle (Rs)</span><input type="number" inputMode="numeric" defaultValue={perBottle || ''} placeholder="0" onBlur={e => { const v = Math.max(0, Number(e.target.value) || 0); if (v !== perBottle) { setCompanySettings(prev => ({ ...prev, riderPerBottle:v })); zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString()); triggerToast('Commission rate save.', 'success'); } }} /></div>
+                {zxFeat('export') && <button type="button" className="zm-btn is-soft mt-2" onClick={() => zxExportCsv(`Rider-Report-${ym}`, [['Rider','Delivery','Bottle','Cash','Commission'], ...riderMonth.map(x => [x.r.name, x.deliveries, x.bottles, x.cash, x.commission])])}><i className="fa-solid fa-file-excel mr-2"></i>Excel</button>}
+              </div>}
+              {canOpenTab('staff-cash-handovers') && <button type="button" className="zm-btn is-soft mt-3" onClick={() => openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'staff-cash-handovers'))}>Purani tafseeli Cash Sheet</button>}
+            </div>
+          </div>
+        );
+      };
+
       return (
         <div className="mu-app-shell zx-shell bg-slate-50 text-slate-800 min-h-screen flex flex-col font-sans relative">
-          
+
+
+          {dayCloseOpen && (() => {
+            const date = checkinDate;
+            const sum = businessCalculationEngine.summarizeRange(date, date);
+            const dayOrders = zxAllOrders().filter(o => o.date === date);
+            const delivered = dayOrders.filter(o => o.status === 'Delivered');
+            const bottles = delivered.reduce((t, o) => t + (Number(o.qty) || 0), 0);
+            const unverified = businessCalculationEngine.riderDayStats(date).filter(r => r.assigned > 0 && !r.handover);
+            const next = shiftDateValue(date, 1);
+            const nextDue = customers.filter(c => c.activeStatus && (!zxFeat('schedule') || zxIsDue(c, next))).length;
+            return (
+              <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setDayCloseOpen(false); }}>
+                <div className="zm-modal">
+                  <div className="zm-modal-head"><i className="fa-solid fa-moon"></i><div><h3>Din Band Karein</h3><p>{zmDateLabel(date)}</p></div></div>
+                  <div className="zm-modal-body">
+                    {[['Deliveries', `${delivered.length} ghar · ${bottles} bottle`], ['Sale', zxRs(sum.netSales)], ['Cash', zxRs(sum.cashSales + sum.riderCashExpected)], ['Online', zxRs(sum.onlineSales)], ['Udhaar', zxRs(sum.creditSales)], ['Wusooli', zxRs(sum.recovery)], ['Kharche', zxRs(sum.expenses)]].map(([l, v]) => <div key={l} className="zm-line"><span>{l}</span><b>{v}</b></div>)}
+                    {zxFeat('profit') && <div className="zm-line is-total"><span>Aaj ka munafa</span><b className={sum.netProfit < 0 ? 'is-red' : 'is-green'}>{zxRs(sum.netProfit)}</b></div>}
+                    {unverified.length > 0 && <div className="zm-alert is-amber is-inline"><i className="fa-solid fa-wallet"></i><div><b>Cash abhi verify nahi hua</b><span>{unverified.map(r => `${r.rider.name} (${zxRs(r.cashInHand)})`).join(', ')} — baad mein Cash Sheet se verify ho sakta hai.</span></div></div>}
+                    <div className="zm-alert is-teal is-inline"><i className="fa-solid fa-route"></i><div><b>Kal ({zmDateLabel(next)}) ki route sheet</b><span>{nextDue} customers ke saath khud ban jayegi. Aaj ki entries history mein mehfooz.</span></div></div>
+                  </div>
+                  <div className="zm-modal-foot"><button type="button" className="zm-btn is-soft" onClick={() => setDayCloseOpen(false)}>Abhi nahi</button><button type="button" className="zm-btn is-dark" onClick={zxDoDayClose}>Din Band Karein</button></div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {mRemind && (() => {
+            const id = mRemind.ids[mRemind.idx];
+            const c = customers.find(x => x.id === id);
+            const total = mRemind.ids.length;
+            const done = mRemind.idx >= total;
+            return (
+              <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setMRemind(null); }}>
+                <div className="zm-modal">
+                  <div className="zm-modal-head is-wa"><i className="fa-brands fa-whatsapp"></i><div><h3>{mRemind.kind === 'package' ? 'Package yaad-dihani' : 'Udhaar yaad-dihani'}</h3><p>{done ? 'Mukammal' : `${mRemind.idx + 1} / ${total}`}</p></div></div>
+                  <div className="zm-modal-body">
+                    {done || !c ? <div className="zm-empty"><i className="fa-solid fa-circle-check"></i>Sab ko bhej diya gaya!</div> : <>
+                      <div className="zm-line"><span>{c.name}<small>{c.phone}</small></span><b className="is-amber">{mRemind.kind === 'package' ? `${Number(c.pkgBottles) || 0} bottle` : zxRs(c.creditBalance)}</b></div>
+                      <pre className="zm-msg">{mRemind.kind === 'package' ? zxPackageMessage(c) : zxUdhaarMessage(c)}</pre>
+                    </>}
+                  </div>
+                  <div className="zm-modal-foot">
+                    {done || !c ? <button type="button" className="zm-btn is-dark" onClick={() => setMRemind(null)}>Band karein</button> : <>
+                      <button type="button" className="zm-btn is-soft" onClick={() => setMRemind(p => ({ ...p, idx:p.idx + 1 }))}>Chhorein</button>
+                      <button type="button" className="zm-btn is-wa" onClick={() => { zxSendWhatsApp(c.phone, mRemind.kind === 'package' ? zxPackageMessage(c) : zxUdhaarMessage(c)); setMRemind(p => ({ ...p, idx:p.idx + 1 })); }}>Bhejein →</button>
+                    </>}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {zxFeaturesOpen && (
+            <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setZxFeaturesOpen(false); }}>
+              <div className="zm-modal is-wide">
+                <div className="zm-modal-head"><i className="fa-solid fa-toggle-on"></i><div><h3>Features On / Off</h3><p>Jo zaroorat ho on karein — off feature screens se chhup jata hai</p></div></div>
+                <div className="zm-modal-body">
+                  {ZX_FEATURES.map(f => { const on = zxFeat(f.id); return (
+                    <label key={f.id} className={`zm-feat ${on ? 'is-on' : ''}`}>
+                      <span className="zm-feat-icon"><i className={f.icon.startsWith('fa-brands') ? f.icon : `fa-solid ${f.icon}`}></i></span>
+                      <span className="flex-1 min-w-0"><b>{f.label}</b><small>{f.desc}</small></span>
+                      <input type="checkbox" checked={on} disabled={isStaffSession} onChange={e => zxSetFeat(f.id, e.target.checked)} /><i className="zm-switch"></i>
+                    </label>
+                  ); })}
+                  {zxFeat('bottleAlert') && <div className="zm-inline"><span>Bottle alert jab khali bottle itni ya zyada hon</span><input type="number" inputMode="numeric" defaultValue={Number(companySettings?.bottleAlertLimit) || 5} onBlur={e => { const v = Math.max(1, Number(e.target.value) || 5); setCompanySettings(prev => ({ ...prev, bottleAlertLimit:v })); zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString()); }} /></div>}
+                </div>
+                <div className="zm-modal-foot"><button type="button" className="zm-btn is-dark" onClick={() => setZxFeaturesOpen(false)}>Theek hai</button></div>
+              </div>
+            </div>
+          )}
+
+          {pinSetup && <div className="zx-pin-setup-wrap">
+            <div className="zx-pin-setup">
+              <i className="fa-solid fa-key zx-pin-setup-icon"></i>
+              <h3>{pinSetup.stage === 1 ? 'Apna 6 hindson ka PIN banayein' : 'PIN dobara likhein'}</h3>
+              <p>Agli dafa is device par email nahi — bas account tap karein aur PIN. Internet ke baghair bhi.</p>
+              {zxPinDots(pinSetup.value.length)}
+              <div className="zx-pin-error">{pinSetup.error}</div>
+              {zxKeypad(zxPinSetupDigit)}
+              <button type="button" className="zx-pin-later" onClick={() => setPinSetup(null)}>Baad mein</button>
+            </div>
+          </div>}
+
           {/* SCREEN SIMULATOR MODAL */}
           {activeReceiptPreview && (
             <div className="fixed inset-0 bg-black/60 z-[180] flex items-center justify-center p-4 overflow-y-auto animate-fadeIn">
@@ -8206,8 +9091,8 @@
                   <span className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider">
                     <i className="fa-solid fa-receipt text-sky-400"></i> Receipt Simulator
                   </span>
-                  <button 
-                    onClick={() => setActiveReceiptPreview(null)} 
+                  <button
+                    onClick={() => setActiveReceiptPreview(null)}
                     className="text-slate-400 hover:text-white transition"
                   >
                     <i className="fa-solid fa-xmark text-lg"></i>
@@ -8321,17 +9206,17 @@
 
                 {/* Print Trigger Button */}
                 <div className="bg-slate-50 border-t border-slate-200 px-5 py-4 flex gap-2">
-                  <button 
-                    onClick={() => setActiveReceiptPreview(null)} 
+                  <button
+                    onClick={() => setActiveReceiptPreview(null)}
                     className="flex-1 py-2 px-4 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-extrabold rounded-lg transition"
                   >
                     Close Preview
                   </button>
-                  <button 
+                  <button
                     onClick={() => {
                       triggerThermalPrint('invoice', activeReceiptPreview);
                       setActiveReceiptPreview(null);
-                    }} 
+                    }}
                     className="flex-1 py-2 px-4 bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold rounded-lg shadow-md transition flex items-center justify-center gap-1.5"
                   >
                     <i className="fa-solid fa-print"></i> Send to POS-80
@@ -8526,7 +9411,7 @@
               <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 transform scale-100 transition-all">
                 <div className="text-center">
                   <div className={`inline-flex items-center justify-center w-12 h-12 rounded-full mb-4 ${
-                    modal.type === 'danger' ? 'bg-red-100 text-red-600' : 
+                    modal.type === 'danger' ? 'bg-red-100 text-red-600' :
                     modal.type === 'success' ? 'bg-emerald-100 text-emerald-600' : 'bg-sky-100 text-sky-600'
                   }`}>
                     {modal.type === 'danger' ? <i className="fa-solid fa-triangle-exclamation text-xl"></i> : <i className="fa-solid fa-circle-info text-xl"></i>}
@@ -8558,7 +9443,7 @@
                   <h3 className="text-lg font-bold text-slate-900">Settle & Deliver Order</h3>
                   <p className="text-xs text-slate-500">Update delivered quantity and empty bottle returns.</p>
                 </div>
-                
+
                 <div className="space-y-3 text-left my-4">
                   <div className="bg-slate-50 p-3 rounded-lg border border-slate-100 text-xs font-semibold">
                     <p><strong>Customer:</strong> {activeOrderToSettle.customerName}</p>
@@ -8575,7 +9460,7 @@
 
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Status Action</label>
-                    <select 
+                    <select
                       value={settlePaymentType}
                       onChange={e => setSettlePaymentType(e.target.value)}
                       className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-sm focus:outline-none bg-white font-semibold"
@@ -8590,8 +9475,8 @@
                   {activeOrderToSettle.product === 'prod-19l' && settlePaymentType !== 'Cancelled' && (
                     <div>
                       <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Returned Empty Jars</label>
-                      <input 
-                        type="number" 
+                      <input
+                        type="number"
                         min="0"
                         value={returnedEmptiesCount}
                         onChange={e => setReturnedEmptiesCount(e.target.value)}
@@ -8674,12 +9559,32 @@
                   </div>
                   <div className="p-5 space-y-4">
                     <div className="grid grid-cols-2 gap-3">
-                      {[['Kul Udhaar Baqi', zxRs(Math.max(0, Number(c.creditBalance) || 0)), 'fa-file-invoice-dollar', 'amber'], ['Khali Bottles', String(Number(c.emptyGallons) || 0), 'fa-recycle', 'cyan'], ['Is mahine Bottles', `${month.bottles}`, 'fa-bottle-water', 'blue'], ['Is mahine Bill', zxRs(month.bill), 'fa-file-invoice', 'green']].map(k => <div key={k[0]} className={`zx-kpi zx-tone-${k[3]}`} style={{ padding:'12px 14px' }}><div className="zx-kpi-top"><span className="zx-kpi-label">{k[0]}</span><span className="zx-kpi-icon" style={{ width:30, height:30 }}><i className={`fa-solid ${k[2]}`}></i></span></div><div className="zx-kpi-value" style={{ fontSize:21, marginTop:6 }}>{k[1]}</div></div>)}
+                      {[[Number(c.creditBalance) < 0 ? 'Advance Jama' : 'Kul Udhaar Baqi', zxRs(Math.abs(Number(c.creditBalance) || 0)), 'fa-file-invoice-dollar', Number(c.creditBalance) < 0 ? 'green' : 'amber'], ['Khali Bottles', String(Number(c.emptyGallons) || 0), 'fa-recycle', 'cyan'], ['Is mahine Bottles', `${month.bottles}`, 'fa-bottle-water', 'blue'], ['Is mahine Bill', zxRs(month.bill), 'fa-file-invoice', 'green']].map(k => <div key={k[0]} className={`zx-kpi zx-tone-${k[3]}`} style={{ padding:'12px 14px' }}><div className="zx-kpi-top"><span className="zx-kpi-label">{k[0]}</span><span className="zx-kpi-icon" style={{ width:30, height:30 }}><i className={`fa-solid ${k[2]}`}></i></span></div><div className="zx-kpi-value" style={{ fontSize:21, marginTop:6 }}>{k[1]}</div></div>)}
                     </div>
                     <div className="zx-card">
                       <div className="flex items-center justify-between gap-3"><div><h3 className="zx-card-title"><i className="fa-solid fa-shield-heart text-violet-500 mr-2"></i>Guarantee / Security</h3><p className="zx-card-sub">Bottles ki zamanat jo customer ne jama karwayi</p></div><strong className="text-lg text-violet-700">{zxRs(c.securityDeposit)}</strong></div>
                       {hasPermission('edit-records') && <div className="flex gap-2 mt-3"><input type="number" min="0" value={guaranteeDraft} onChange={e => setGuaranteeDraft(e.target.value)} className="flex-1 border rounded-lg px-3 py-2 text-sm" placeholder="Raqam" /><button type="button" onClick={() => zxSaveGuarantee(c)} className="bg-violet-600 text-white px-4 rounded-lg text-xs font-black">Save</button></div>}
                     </div>
+                    {zxFeat('package') && <div className="zx-card">
+                      <div className="flex items-center justify-between gap-3"><div><h3 className="zx-card-title"><i className="fa-solid fa-box-open text-teal-600 mr-2"></i>Advance / Package</h3><p className="zx-card-sub">Pehle se paise — har delivery par bottle kam</p></div><strong className={`text-lg ${Number(c.pkgBottles) > 0 && Number(c.pkgBottles) <= 2 ? 'text-amber-600' : 'text-teal-700'}`}>{Number(c.pkgBottles) || 0} bottle</strong></div>
+                      {Number(c.creditBalance) < 0 && <p className="text-xs font-bold text-emerald-700 mt-1">Advance jama: {zxRs(-Number(c.creditBalance))}</p>}
+                      {(hasPermission('edit-records') || !isStaffSession) && <div className="grid grid-cols-3 gap-2 mt-3"><input type="number" inputMode="numeric" min="1" value={zxPkgDraft.bottles} onChange={e => setZxPkgDraft(p => ({ ...p, bottles:e.target.value, amount:p.amount || String((Number(e.target.value) || 0) * zxRateFor(c, 'prod-19l')) }))} className="border rounded-lg px-3 py-2 text-sm" placeholder="Bottles" /><input type="number" inputMode="numeric" min="0" value={zxPkgDraft.amount} onChange={e => setZxPkgDraft(p => ({ ...p, amount:e.target.value }))} className="border rounded-lg px-3 py-2 text-sm" placeholder="Raqam" /><select value={zxPkgDraft.mode} onChange={e => setZxPkgDraft(p => ({ ...p, mode:e.target.value }))} className="border rounded-lg px-2 py-2 text-sm"><option>Cash</option><option>Online</option></select><button type="button" onClick={() => zxGivePackage(c)} className="col-span-3 bg-teal-600 text-white py-2.5 rounded-lg text-xs font-black">Package dein (paise wusool)</button></div>}
+                      {Number(c.pkgBottles) > 0 && Number(c.pkgBottles) <= 3 && c.phone && <button type="button" onClick={() => zxSendWhatsApp(c.phone, zxPackageMessage(c))} className="w-full mt-2 bg-emerald-50 text-emerald-700 border border-emerald-200 py-2 rounded-lg text-xs font-black"><i className="fa-brands fa-whatsapp mr-1"></i>Package khatam hone ki yaad-dihani</button>}
+                    </div>}
+                    {zxFeat('schedule') && (() => { const sc = zxSchedDraft?.id === c.id ? zxSchedDraft : { id:c.id, type:c.schedule?.type || 'daily', every:c.schedule?.every || 2, start:c.schedule?.start || checkinDate, days:c.schedule?.days || [] }; const set = (patch) => setZxSchedDraft({ ...sc, ...patch }); return (
+                      <div className="zx-card">
+                        <div className="flex items-center justify-between gap-3"><div><h3 className="zx-card-title"><i className="fa-solid fa-calendar-week text-sky-600 mr-2"></i>Delivery Schedule</h3><p className="zx-card-sub">Ab: {zxScheduleText(c)}{zxIsDue(c, checkinDate) ? ' · aaj baari hai' : ' · aaj baari nahi'}</p></div></div>
+                        <div className="zx-seg mt-3">{[['daily', 'Roz'], ['alternate', 'Har kuch din'], ['weekdays', 'Hafte ke din']].map(([k, l]) => <button type="button" key={k} className={sc.type === k ? 'is-active' : ''} onClick={() => set({ type:k })}>{l}</button>)}</div>
+                        {sc.type === 'alternate' && <div className="flex items-center gap-2 mt-3 text-xs font-bold text-slate-600">Har<input type="number" min="2" max="30" value={sc.every} onChange={e => set({ every:e.target.value })} className="w-16 border rounded-lg px-2 py-1.5" />din baad, shuru<input type="date" value={sc.start} onChange={e => set({ start:e.target.value })} className="border rounded-lg px-2 py-1.5" /></div>}
+                        {sc.type === 'weekdays' && <div className="flex flex-wrap gap-1.5 mt-3">{ZX_WEEKDAYS.map((d, i) => { const on = sc.days.includes(i); return <button type="button" key={d} onClick={() => set({ days:on ? sc.days.filter(x => x !== i) : [...sc.days, i].sort() })} className={`px-3 py-1.5 rounded-lg text-xs font-black border ${on ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-600'}`}>{d}</button>; })}</div>}
+                        <button type="button" onClick={() => { if (sc.type === 'weekdays' && !sc.days.length) return triggerToast('Kam az kam aik din chunein.', 'error'); zxSaveCustomerPatch(c, { schedule:{ type:sc.type, every:Math.max(2, Number(sc.every) || 2), start:sc.start || checkinDate, days:sc.days } }, `${c.name} ka schedule save.`); setZxSchedDraft(null); }} className="w-full mt-3 bg-sky-600 text-white py-2.5 rounded-lg text-xs font-black">Schedule Save</button>
+                      </div>
+                    ); })()}
+                    {zxFeat('customRate') && (hasPermission('edit-records') || !isStaffSession) && <div className="zx-card">
+                      <div><h3 className="zx-card-title"><i className="fa-solid fa-tags text-amber-600 mr-2"></i>Is customer ka apna Rate</h3><p className="zx-card-sub">Khaali chhorein to aam rate lagega</p></div>
+                      <div className="space-y-2 mt-3">{products.filter(p => (p.status || (p.active === false ? 'Inactive' : 'Active')) === 'Active').map(p => <div key={p.id} className="flex items-center gap-2"><span className="flex-1 text-sm font-bold text-slate-700">{p.name}<small className="block text-[10px] text-slate-400">Aam: {zxRs(p.retail)}</small></span><input type="number" inputMode="numeric" min="0" value={zxRateDraft[`${c.id}:${p.id}`] ?? (c.rates?.[p.id] || '')} onChange={e => setZxRateDraft(d => ({ ...d, [`${c.id}:${p.id}`]:e.target.value }))} className="w-28 border rounded-lg px-3 py-2 text-sm text-right" placeholder={String(p.retail)} /></div>)}</div>
+                      <button type="button" onClick={() => { const rates = { ...(c.rates || {}) }; Object.entries(zxRateDraft).forEach(([k, v]) => { const [cid, pid] = k.split(':'); if (cid !== c.id) return; const n = Number(v); if (Number.isFinite(n) && n > 0) rates[pid] = n; else delete rates[pid]; }); zxSaveCustomerPatch(c, { rates }, `${c.name} ka rate save.`); setZxRateDraft({}); }} className="w-full mt-3 bg-amber-500 text-white py-2.5 rounded-lg text-xs font-black">Rate Save</button>
+                    </div>}
                     <div className="grid grid-cols-3 gap-2">
                       {canOpenTab('dispatch') && <button type="button" onClick={() => { setOrderCustId(c.id); setManualPhone(c.phone || ''); setManualName(c.name || ''); setManualAddress(c.address || ''); setSalesDeskMode('dispatch'); setKhataCustomerId(''); openPermittedTab('dispatch'); }} className="zx-hero-action justify-center flex-col text-center"><i className="fa-solid fa-truck-fast"></i><span>Nayi Order</span></button>}
                       {canOpenTab('ledger') && <button type="button" onClick={() => { setKhataCustomerId(''); handleGlobalSearchOpen({ type:'Customer Ledger', title:c.name, tab:'ledger', id:c.id, mode:'customer-ledger' }); }} className="zx-hero-action justify-center flex-col text-center"><i className="fa-solid fa-hand-holding-dollar"></i><span>Payment Lo</span></button>}
@@ -8732,7 +9637,7 @@
               <div className="zx-user">
                 <div className="zx-avatar">{String(currentUser?.user || 'ZW').slice(0, 2)}</div>
                 <div className="zx-user-text"><strong>{currentUser?.user}</strong>{currentUser?.master ? <span className="is-master"><i className="fa-solid fa-crown mr-1"></i>Master Admin</span> : <span>{currentUser?.role}</span>}</div>
-                <button type="button" className="zx-logout" title="Logout" onClick={handleLogout}><i className="fa-solid fa-right-from-bracket"></i></button>
+                {!isStaffSession && <button type="button" className="zx-logout" title="Features On/Off" onClick={() => setZxFeaturesOpen(true)}><i className="fa-solid fa-toggle-on"></i></button>}<button type="button" className="zx-logout" title="Lock (PIN se khulega)" onClick={handleLock}><i className="fa-solid fa-lock"></i></button><button type="button" className="zx-logout" title="Sign out (is device se)" onClick={() => triggerConfirmModal('Sign out', 'Is PC se sign out? Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut())}><i className="fa-solid fa-right-from-bracket"></i></button>
               </div>
             </div>
           </aside>
@@ -8746,7 +9651,14 @@
             let personal = null;
             try { personal = JSON.parse(zahiStorage.getItem(myKey) || 'null'); } catch (error) { personal = null; }
             const mine = Array.isArray(personal) && personal.length ? assigned.filter(item => personal.includes(item.id)) : assigned;
-            const tabs = mine.slice(0, 4);
+            const assignedIds = assigned.map(item => item.id);
+            const tabs = [
+              { id:'m-aaj', label:'Aaj', icon:'fa-list-check', need:['daily-checkin'] },
+              { id:'m-register', label:'Register', icon:'fa-book-open', need:['ledger','monthly-bill','reports'] },
+              { id:'m-customers', label:'Customers', icon:'fa-users', need:['customers'] },
+              { id:'m-cash', label:'Cash', icon:'fa-wallet', need:['staff-cash-handovers'] }
+            ].filter(t => canOpenTab(t.id) && t.need.some(x => assignedIds.includes(x)));
+            const usage = zxUsage.get();
             const activeItem = PRIMARY_NAV_ITEMS.find(isNavItemActive);
             const pending = getPendingSyncQueue().length;
             const syncTone = !isCloudOnline ? 'is-off' : cloudError ? 'is-warn' : pending ? 'is-warn' : 'is-ok';
@@ -8761,15 +9673,15 @@
             };
             return (
               <>
-                <header className="zx-mhead">
+                {!String(activeTab).startsWith('m-') && <header className="zx-mhead">
                   <div className="zx-mhead-logo"><img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="" /></div>
                   <div className="zx-mhead-title"><strong>{activeItem?.label || 'Dashboard'}</strong><span>{companySettings?.companyName || 'Neer Drinking Water'}</span></div>
                   <button type="button" className={`zx-sync ${syncTone}`} onClick={() => isCloudOnline ? connectFirebaseAndSync(true) : triggerToast('Offline mode — login email se karein to sync chalega.', 'info')} title={cloudStatus}><i className={`fa-solid ${cloudBusy ? 'fa-rotate fa-spin' : syncTone === 'is-ok' ? 'fa-cloud' : syncTone === 'is-off' ? 'fa-cloud-slash' : 'fa-cloud-arrow-up'}`}></i>{syncText}</button>
                   <button type="button" className="zx-mhead-avatar" onClick={() => setMobileMoreOpen(true)} aria-label="Menu">{String(currentUser?.user || 'ZW').slice(0, 2)}</button>
-                </header>
+                </header>}
                 <nav className="zx-mtabs">
-                  {tabs.map(item => <button type="button" key={`mt-${item.id}`} onClick={() => openNavItem(item)} className={isNavItemActive(item) ? 'is-active' : ''}><i className={`fa-solid ${item.icon}`}></i><span>{shortLabel(item)}</span></button>)}
-                  <button type="button" onClick={() => setMobileMoreOpen(true)} className={mobileMoreOpen ? 'is-active' : ''}><i className="fa-solid fa-grip"></i><span>Mazeed</span></button>
+                  {tabs.map(t => <button type="button" key={`mt-${t.id}`} onClick={() => { setMobileMoreOpen(false); setActiveTab(t.id); window.scrollTo?.(0, 0); }} className={activeTab === t.id && !mobileMoreOpen ? 'is-active' : ''}><i className={`fa-solid ${t.icon}`}></i><span>{t.label}</span></button>)}
+                  <button type="button" onClick={() => setMobileMoreOpen(true)} className={mobileMoreOpen || (!String(activeTab).startsWith('m-')) ? 'is-active' : ''}><i className="fa-solid fa-grip"></i><span>Mazeed</span></button>
                 </nav>
                 {mobileMoreOpen && <div className="zx-sheet-wrap" onMouseDown={e => { if (e.target === e.currentTarget) { setMobileMoreOpen(false); setMobileEditScreens(false); } }}>
                   <div className="zx-sheet">
@@ -8777,9 +9689,11 @@
                     <div className="zx-user" style={{ background:'#f2f6fa' }}>
                       <div className="zx-avatar">{String(currentUser?.user || 'ZW').slice(0, 2)}</div>
                       <div className="zx-user-text"><strong style={{ color:'#0f2133' }}>{currentUser?.user}</strong>{currentUser?.master ? <span className="is-master" style={{ color:'#b45309' }}><i className="fa-solid fa-crown mr-1"></i>Master Admin</span> : <span style={{ color:'#5c7186' }}>{currentUser?.role}</span>}</div>
-                      <button type="button" className="zx-logout" title="Logout" onClick={() => { setMobileMoreOpen(false); handleLogout(); }}><i className="fa-solid fa-right-from-bracket"></i></button>
+                      <button type="button" className="zx-logout" title="Lock" onClick={() => { setMobileMoreOpen(false); handleLock(); }}><i className="fa-solid fa-lock"></i></button>
                     </div>
                     <div className={`zx-sync-card ${syncTone}`}><i className="fa-solid fa-cloud"></i><div><strong>{cloudStatus}</strong><span>{cloudLastSync ? `Aakhri sync: ${new Date(cloudLastSync).toLocaleString()}` : 'Abhi sync nahi hua'}{pending ? ` · ${pending} entries baqi` : ''}</span></div>{isCloudOnline && <button type="button" onClick={() => connectFirebaseAndSync(true)}>Abhi Sync</button>}</div>
+                    {isCloudOnline && <div className="zm-usage"><div><span>Aaj is device ka istemaal</span><b>{usage.r.toLocaleString()} parhna · {usage.w.toLocaleString()} likhna</b></div><i><em style={{ width:`${Math.min(100, usage.r / 500)}%` }}></em></i><small>Muft hadd (poore plant ki): 50,000 parhna + 20,000 likhna roz. Sync sirf naye badlaav laati hai.</small>{!isStaffSession && <button type="button" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Poora Sync', 'Sara data cloud se dobara milaya jayega (zyada reads lagte hain). Sirf tab karein jab koi entry na dikhe.', 'info', () => handleManualCloudSync()); }}>Poora Sync</button>}</div>}
+                    {!isStaffSession && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxFeaturesOpen(true); }}><i className="fa-solid fa-toggle-on"></i><span><b>Features On / Off</b><small>Schedule, rate, package, munafa, alerts…</small></span><i className="fa-solid fa-chevron-right"></i></button>}
                     {!mobileEditScreens ? <>
                       <div className="zx-sheet-head"><b>Meri Screens</b><button type="button" onClick={() => setMobileEditScreens(true)}><i className="fa-solid fa-sliders mr-1"></i>Chunein</button></div>
                       <div className="zx-sheet-grid">
@@ -8787,11 +9701,13 @@
                       </div>
                     </> : <>
                       <div className="zx-sheet-head"><b>Mobile pe kya dikhe?</b><button type="button" onClick={() => setMobileEditScreens(false)}>Ho gaya</button></div>
-                      <p className="text-[11px] text-slate-500 font-semibold mb-2">Pehli 4 screens neeche tabs mein aayengi. {Array.isArray(me.mobileScreens) && me.mobileScreens.length ? 'Admin ne jo screens di hain unhi mein se chunein.' : ''}</p>
+                      <p className="text-[11px] text-slate-500 font-semibold mb-2">Yeh screens "Mazeed" mein dikhengi. {Array.isArray(me.mobileScreens) && me.mobileScreens.length ? 'Admin ne jo screens di hain unhi mein se chunein.' : ''}</p>
                       <div className="space-y-1.5">
                         {assigned.map(item => { const on = mine.some(x => x.id === item.id); return <label key={`pick-${item.id}`} className={`zx-pick ${on ? 'is-on' : ''}`}><input type="checkbox" checked={on} onChange={() => togglePersonal(item.id)} /><i className={`fa-solid ${item.icon}`}></i><span>{item.label}</span></label>; })}
                       </div>
                     </>}
+                    <button type="button" className="zm-signout" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Is phone se Sign out', 'Yeh account is phone se hat jayega. Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut()); }}><i className="fa-solid fa-right-from-bracket mr-2"></i>Is phone se Sign out / doosra account</button>
+                    <p className="zm-version">Zahi Water Management · {APP_VERSION}</p>
                   </div>
                 </div>}
               </>
@@ -8840,7 +9756,7 @@
 
             <div className="absolute right-3 top-2.5 hidden lg:block">
               <button onClick={handleLogout} className="px-4 py-3 bg-white text-slate-800 text-xs font-black rounded-xl transition flex items-center justify-center gap-2 border border-white/80 shadow-sm">
-                <i className="fa-solid fa-right-from-bracket"></i> Logout
+                <i className="fa-solid fa-lock"></i> Lock
               </button>
             </div>
           </aside>
@@ -8937,14 +9853,18 @@
               </div>
             </header>
 
-            <div className={`${activeTab === 'dashboard' ? 'p-0' : 'p-3 sm:p-4 lg:p-5 space-y-4'} flex-1`}>
+            <div className={`${activeTab === 'dashboard' ? 'p-0' : String(activeTab).startsWith('m-') ? 'p-0 zm-pad0' : 'p-3 sm:p-4 lg:p-5 space-y-4'} flex-1`}>
+              {activeTab === 'm-aaj' && renderMAaj()}
+              {activeTab === 'm-register' && renderMRegister()}
+              {activeTab === 'm-customers' && renderMCustomers()}
+              {activeTab === 'm-cash' && renderMCash()}
               {activeTab === 'dispatch' && (
                 <div className="grid grid-cols-2 gap-2 max-w-xl bg-white border border-slate-200 rounded-xl p-2 shadow-sm">
                   <button onClick={() => setSalesDeskMode('dispatch')} className={`px-4 py-3 rounded-lg text-xs font-black ${salesDeskMode === 'dispatch' ? 'bg-sky-600 text-white shadow' : 'bg-slate-50 text-slate-600'}`}><i className="fa-solid fa-truck mr-2"></i>Delivery Dispatch</button>
                   <button onClick={() => setSalesDeskMode('counter')} className={`px-4 py-3 rounded-lg text-xs font-black ${salesDeskMode === 'counter' ? 'bg-sky-600 text-white shadow' : 'bg-slate-50 text-slate-600'}`}><i className="fa-solid fa-cash-register mr-2"></i>Counter POS</button>
                 </div>
               )}
-              
+
               {/* TAB 1: DAILY ROUTE CHECKIN SHEET */}
               {activeTab === 'daily-checkin' && (() => {
                 const q = routeSearch.trim().toLowerCase();
@@ -8981,6 +9901,8 @@
                       </section>
                     </div>
 
+                    {checkinDate < getLocalISODate() && !isStaffSession && <div className="zm-alert is-amber is-desk mt-4"><i className="fa-solid fa-triangle-exclamation"></i><div><b>{checkinDate} ka din band nahi hua</b><span>Aaj {getLocalISODate()} hai. Pehle pichla din band karein — phir aaj ki route sheet khud ban jayegi.</span></div><button type="button" onClick={handleTriggerDayClose}>Din Band Karein</button></div>}
+                    {zxFeat('schedule') && (() => { const hidden = customers.filter(c => c.activeStatus && (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && !zxIsDue(c, checkinDate) && !processedOrdersMap[c.id]).length; return (hidden > 0 || zxShowAllDue) ? <button type="button" className="zm-note is-desk mt-3" onClick={() => setZxShowAllDue(v => !v)}><i className="fa-solid fa-calendar-week"></i>{zxShowAllDue ? <>Sab customers dikh rahe hain — <b>sirf aaj ki baari dikhayein</b></> : <>{hidden} customers ki aaj baari nahi (schedule) — <b>sab dikhayein</b></>}</button> : null; })()}
                     <div className="zx-card mt-4">
                       <div className="flex gap-2 overflow-x-auto pb-1">
                         {['All', ...routesList].map(route => { const total = routeCount(route); const done = routeDoneCount(route); const active = selectedCheckinRoute === route; return (
@@ -9003,7 +9925,7 @@
                       {list.map(cust => {
                         const config = checkinStates[cust.id] || { productId:'prod-19l', qty:1, returnedEmpties:1, paymentStatus:'Received', selected:true };
                         const selectedProd = products.find(p => p.id === config.productId);
-                        const totalLineCost = selectedProd ? selectedProd.retail * config.qty : 0;
+                        const totalLineCost = selectedProd ? zxRateFor(cust, config.productId) * config.qty : 0;
                         const pendingOrder = pendingOrdersMap[cust.id];
                         const info = cust.processedInfo;
                         const customerCell = (
@@ -9050,7 +9972,7 @@
                           <div key={cust.id} className={`zx-rs-row ${config.selected ? '' : 'is-off'}`}>
                             <label className="zx-rs-check" title="Bulk confirm ke liye tick"><input type="checkbox" checked={!!config.selected} onChange={() => updateIndividualCheckinState(cust.id, 'selected', !config.selected)} /></label>
                             {customerCell}
-                            <span className="zx-rs-cell"><select value={config.productId} onChange={e => updateIndividualCheckinState(cust.id, 'productId', e.target.value)} className="w-full border rounded-lg px-2 py-2 text-xs font-bold">{activeProducts.map(p => <option key={p.id} value={p.id}>{p.name} (Rs {p.retail})</option>)}</select></span>
+                            <span className="zx-rs-cell"><select value={config.productId} onChange={e => updateIndividualCheckinState(cust.id, 'productId', e.target.value)} className="w-full border rounded-lg px-2 py-2 text-xs font-bold">{activeProducts.map(p => <option key={p.id} value={p.id}>{p.name} (Rs {zxRateFor(cust, p.id)})</option>)}</select></span>
                             <span className="zx-rs-cell"><span className="zx-step"><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'qty', Math.max(1, config.qty - 1))}>−</button><b>{config.qty}</b><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'qty', config.qty + 1)}>+</button></span></span>
                             <span className="zx-rs-cell">{config.productId === 'prod-19l' ? <span className="zx-step is-jar"><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'returnedEmpties', Math.max(0, config.returnedEmpties - 1))}>−</button><b>{config.returnedEmpties}</b><button type="button" onClick={() => updateIndividualCheckinState(cust.id, 'returnedEmpties', config.returnedEmpties + 1)}>+</button></span> : <span className="block text-center text-slate-300">—</span>}</span>
                             <span className="zx-rs-cell"><select value={config.riderId || selectedRouteRiderId} onChange={e => updateIndividualCheckinState(cust.id, 'riderId', e.target.value)} className={`w-full border rounded-lg px-2 py-2 text-xs font-bold ${(config.riderId || selectedRouteRiderId) ? '' : 'border-amber-300 bg-amber-50'}`}><option value="">Rider chunein</option>{activeRiders.map(rider => <option key={rider.id} value={rider.id}>{rider.name}</option>)}</select></span>
@@ -9074,10 +9996,10 @@
               {activeTab === 'dispatch' && salesDeskMode === 'dispatch' && (
                 <div className="neer-admin-panel sales-desk-compact space-y-3 animate-fadeIn font-semibold text-slate-700">
                   <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                    
+
                     {/* Left Sidebar Layout */}
                     <div className="space-y-6 h-fit">
-                      
+
                       {/* CARD 1: Quick Register Customer */}
                       {false && (
                       <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-sm">
@@ -9087,57 +10009,57 @@
                         <form onKeyDown={handleEnterMoveNext} onSubmit={handleDispatchQuickRegister} className="space-y-3 text-xs">
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Customer Name *</label>
-                            <input 
-                              type="text" 
+                            <input
+                              type="text"
                               value={quickRegName}
                               onChange={e => setQuickRegName(e.target.value)}
-                              placeholder="e.g. Muhammad Kamran" 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white" 
-                              required 
+                              placeholder="e.g. Muhammad Kamran"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white"
+                              required
                             />
                           </div>
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Mobile Number *</label>
-                            <input 
-                              type="text" 
+                            <input
+                              type="text"
                               value={quickRegPhone}
                               onChange={e => setQuickRegPhone(e.target.value)}
-                              placeholder="e.g. 0300-1234567" 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white" 
-                              required 
+                              placeholder="e.g. 0300-1234567"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white"
+                              required
                             />
                           </div>
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Address *</label>
-                            <input 
-                              type="text" 
+                            <input
+                              type="text"
                               value={quickRegAddress}
                               onChange={e => setQuickRegAddress(e.target.value)}
-                              placeholder="e.g. Shop 12, Gali 2, Bazar" 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white" 
-                              required 
+                              placeholder="e.g. Shop 12, Gali 2, Bazar"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white"
+                              required
                             />
                           </div>
                           <div className="grid grid-cols-2 gap-2">
                             <div>
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Route Area *</label>
-                              <input 
-                                type="text" 
+                              <input
+                                type="text"
                                 value={quickRegRoute}
                                 onChange={e => handleQuickRegRouteSuggest(e.target.value)}
-                                placeholder="e.g. Gulberg" 
-                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white" 
-                                required 
+                                placeholder="e.g. Gulberg"
+                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-semibold bg-slate-50 focus:bg-white"
+                                required
                               />
                             </div>
                             <div>
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Starting Jars</label>
-                              <input 
-                                type="number" 
+                              <input
+                                type="number"
                                 min="0"
                                 value={quickRegEmpties}
                                 onChange={e => setQuickRegEmpties(e.target.value)}
-                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-bold bg-slate-50 focus:bg-white" 
+                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-500 font-bold bg-slate-50 focus:bg-white"
                               />
                             </div>
                           </div>
@@ -9147,7 +10069,7 @@
                               {products.filter(product => (product.status || (product.active === false ? 'Inactive' : 'Active')) === 'Active').map(product => <option key={product.id} value={product.id}>{product.name}  -  Rs. {product.retail}</option>)}
                             </select>
                           </div>
-                          
+
                           <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 rounded-lg transition text-xs flex items-center justify-center gap-1.5 shadow-sm mt-4">
                             <i className="fa-solid fa-circle-check"></i> Register Customer Profile
                           </button>
@@ -9160,30 +10082,30 @@
                         <h3 className="text-base font-bold text-sky-900 mb-4 flex items-center gap-2 border-b border-slate-100 pb-3">
                           <i className="fa-solid fa-truck"></i> Book Delivery Dispatch
                         </h3>
-                        
+
                         <form onKeyDown={handleEnterMoveNext} onSubmit={handleCreateManualOrder} className="space-y-4 text-xs">
                           <div className="relative">
                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Smart Profile Search</label>
                             <div className="relative">
                               <i className="fa-solid fa-magnifying-glass text-slate-400 absolute left-3 top-3"></i>
-                              <input 
-                                type="text" 
-                                value={manualPhone} 
-                                onChange={e => handleManualPhoneChange(e.target.value)} 
+                              <input
+                                type="text"
+                                value={manualPhone}
+                                onChange={e => handleManualPhoneChange(e.target.value)}
                                 onKeyDown={handleManualKeyDown}
-                                placeholder="Search by name or phone..." 
-                                className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-505 font-semibold bg-white" 
-                                required 
+                                placeholder="Search by name or phone..."
+                                className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-sky-505 font-semibold bg-white"
+                                required
                               />
                             </div>
-                            
+
                             {/* Smart Autocomplete Dropdown */}
                             {showManualSugg && manualSuggestions.length > 0 && (
                               <div className="absolute left-0 right-0 bg-white border rounded-xl shadow-2xl max-h-56 overflow-y-auto mt-1 divide-y z-[60] border-slate-200 animate-fadeIn">
                                 {manualSuggestions.map((s, idx) => (
-                                  <div 
-                                    key={s.id} 
-                                    onClick={() => selectCustomerSugg(s)} 
+                                  <div
+                                    key={s.id}
+                                    onClick={() => selectCustomerSugg(s)}
                                     className={`p-3 text-xs cursor-pointer transition flex items-center justify-between ${activeSuggIdx === idx ? 'bg-sky-50 text-sky-900 font-bold' : 'hover:bg-slate-50'}`}
                                   >
                                     <div className="flex flex-col gap-0.5 max-w-[70%]">
@@ -9209,12 +10131,12 @@
 
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Delivery Address Details</label>
-                            <input 
-                              type="text" 
-                              value={manualAddress} 
-                              onChange={e => setManualAddress(e.target.value)} 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:bg-white" 
-                              required 
+                            <input
+                              type="text"
+                              value={manualAddress}
+                              onChange={e => setManualAddress(e.target.value)}
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:bg-white"
+                              required
                             />
                           </div>
 
@@ -9237,22 +10159,22 @@
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                             <div>
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Route Area</label>
-                              <input 
-                                type="text" 
-                                value={manualRouteArea} 
-                                onChange={e => handleDispatchRouteAreaChange(e.target.value)} 
-                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:bg-white" 
+                              <input
+                                type="text"
+                                value={manualRouteArea}
+                                onChange={e => handleDispatchRouteAreaChange(e.target.value)}
+                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:bg-white"
                               />
                             </div>
                             <div>
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Paid Quantity</label>
-                              <input 
-                                type="number" 
-                                min="1" 
-                                value={orderQty} 
-                                onChange={e => setOrderQty(e.target.value)} 
-                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-bold bg-slate-50 focus:bg-white" 
-                                required 
+                              <input
+                                type="number"
+                                min="1"
+                                value={orderQty}
+                                onChange={e => setOrderQty(e.target.value)}
+                                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-bold bg-slate-50 focus:bg-white"
+                                required
                               />
                             </div>
                             <div>
@@ -9352,9 +10274,9 @@
 
                       <div className="relative mb-6">
                         <i className="fa-solid fa-magnifying-glass text-slate-400 absolute left-3 top-3.5"></i>
-                        <input 
-                          type="text" 
-                          placeholder="Search product code or name..." 
+                        <input
+                          type="text"
+                          placeholder="Search product code or name..."
                           value={counterSearchQuery}
                           onChange={e => setCounterSearchQuery(e.target.value)}
                           className="w-full pl-10 pr-4 py-2.5 border border-slate-300 rounded-lg text-sm bg-slate-50 focus:bg-white focus:outline-none focus:border-sky-500 font-semibold"
@@ -9567,9 +10489,9 @@
                     {/* Integrated Customer Search Bar */}
                     <div className="relative mb-6 max-w-md">
                       <i className="fa-solid fa-magnifying-glass text-slate-400 absolute left-3 top-3"></i>
-                      <input 
-                        type="text" 
-                        placeholder="Search customer name or phone..." 
+                      <input
+                        type="text"
+                        placeholder="Search customer name or phone..."
                         value={gallonSearchQuery}
                         onChange={e => setGallonSearchQuery(e.target.value)}
                         className="w-full pl-10 pr-4 py-2.5 border border-slate-300 rounded-lg text-sm bg-slate-50 focus:bg-white focus:outline-none focus:border-sky-505 font-semibold shadow-sm"
@@ -9588,7 +10510,7 @@
                         </thead>
                         <tbody>
                           {customers
-                            .filter(cust => 
+                            .filter(cust =>
                               cust.name.toLowerCase().includes(gallonSearchQuery.toLowerCase()) ||
                               cust.phone.includes(gallonSearchQuery)
                             )
@@ -9604,25 +10526,25 @@
                                   <td className="px-4 py-3 text-center">
                                     <div className="flex items-center justify-center gap-1.5 font-semibold">
                                       {/* Minus Button */}
-                                      <button 
+                                      <button
                                         type="button"
                                         onClick={() => setTempGallons(prev => ({ ...prev, [cust.id]: Math.max(0, currentVal - 1) }))}
                                         className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-xs transition flex items-center justify-center border shadow-sm cursor-pointer"
                                       >
                                         -
                                       </button>
-                                      
+
                                       {/* Interactive Input Value */}
-                                      <input 
-                                        type="number" 
+                                      <input
+                                        type="number"
                                         min="0"
                                         value={currentVal}
                                         onChange={e => setTempGallons(prev => ({ ...prev, [cust.id]: Math.max(0, Number(e.target.value)) }))}
                                         className="w-16 px-2 py-1.5 border border-slate-300 rounded text-center text-xs focus:outline-none focus:border-sky-505 bg-white font-black text-slate-800"
                                       />
-                                      
+
                                       {/* Plus Button */}
-                                      <button 
+                                      <button
                                         type="button"
                                         onClick={() => setTempGallons(prev => ({ ...prev, [cust.id]: currentVal + 1 }))}
                                         className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-xs transition flex items-center justify-center border shadow-sm cursor-pointer"
@@ -9639,7 +10561,7 @@
                                 </tr>
                               );
                             })}
-                          {customers.filter(cust => 
+                          {customers.filter(cust =>
                             cust.name.toLowerCase().includes(gallonSearchQuery.toLowerCase()) ||
                             cust.phone.includes(gallonSearchQuery)
                           ).length === 0 && (
@@ -9698,7 +10620,7 @@
                       <h3 className="text-base font-bold text-sky-900 mb-4 flex items-center gap-2 border-b border-slate-100 pb-3">
                         <i className="fa-solid fa-dollar-sign"></i> Record Recovery Collection
                       </h3>
-                      
+
                       <form onKeyDown={handleEnterMoveNext} onSubmit={handleReceiveRecovery} className="space-y-4">
                         <div>
                           <label className="block text-xs font-bold text-slate-600 uppercase mb-1 font-semibold">Select Customer</label>
@@ -9912,7 +10834,7 @@
                             </div>
                           );
                         })}
-                        
+
                       </div>
                     </div>}
 
@@ -11193,9 +12115,9 @@
                         </div>
                         <div className="relative w-full sm:w-64">
                           <i className="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-slate-400"></i>
-                          <input 
-                            type="text" 
-                            placeholder="Search Invoice ID or Grahak..." 
+                          <input
+                            type="text"
+                            placeholder="Search Invoice ID or Grahak..."
                             value={reprintSearchQuery}
                             onChange={e => setReprintSearchQuery(e.target.value)}
                             className="w-full pl-9 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:bg-white focus:outline-none focus:border-sky-500 font-semibold"
@@ -11344,7 +12266,7 @@
 
                   {dangerSubTab === 'system-backup' && (
                     <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-sm space-y-6 animate-fadeIn font-semibold">
-                      
+
                       {/* Firebase Configuration Block */}
                       <div className="border border-sky-100 bg-sky-50/50 p-5 rounded-2xl space-y-4">
                         <div className="flex items-center justify-between border-b pb-3 border-sky-100">
@@ -11354,7 +12276,7 @@
                             </h4>
                             <p className="text-slate-500 text-[11px] mt-0.5">Toggle live cloud replication using real-time Firestore database rules.</p>
                           </div>
-                          
+
                           <div className="flex items-center gap-2">
                             <span className={`text-[10px] uppercase font-black px-2.5 py-1 rounded-full ${isCloudOnline ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'}`}>
                               {isCloudOnline ? 'Cloud Mode : ON · Offline Mode : OFF' : 'Cloud Mode : OFF · Offline Mode : ON'}
@@ -11391,35 +12313,35 @@
                         <form onSubmit={handleSaveCloudSettings} className="grid grid-cols-1 md:grid-cols-3 gap-4">
                           <div>
                             <label className="block text-[10px] font-black text-slate-500 uppercase mb-1 font-semibold">Firebase Project ID</label>
-                            <input 
-                              type="text" 
-                              placeholder="Enter Firebase Project ID" 
-                              value={fbProjectId} 
-                              onChange={e => setFbProjectId(e.target.value)} 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold focus:outline-none focus:border-sky-500 bg-white font-semibold" 
+                            <input
+                              type="text"
+                              placeholder="Enter Firebase Project ID"
+                              value={fbProjectId}
+                              onChange={e => setFbProjectId(e.target.value)}
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold focus:outline-none focus:border-sky-500 bg-white font-semibold"
                             />
                           </div>
                           <div>
                             <label className="block text-[10px] font-black text-slate-500 uppercase mb-1 font-semibold">Firebase API Key</label>
-                            <input 
-                              type="password" 
-                              placeholder="Enter Firebase API Key" 
-                              value={fbApiKey} 
-                              onChange={e => setFbApiKey(e.target.value)} 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold focus:outline-none focus:border-sky-500 bg-white font-semibold" 
+                            <input
+                              type="password"
+                              placeholder="Enter Firebase API Key"
+                              value={fbApiKey}
+                              onChange={e => setFbApiKey(e.target.value)}
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold focus:outline-none focus:border-sky-500 bg-white font-semibold"
                             />
                           </div>
                           <div>
                             <label className="block text-[10px] font-black text-slate-500 uppercase mb-1 font-semibold">Auth Domain (Optional)</label>
-                            <input 
-                              type="text" 
-                              placeholder="Enter Firebase Auth Domain" 
-                              value={fbAuthDomain} 
-                              onChange={e => setFbAuthDomain(e.target.value)} 
-                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold focus:outline-none focus:border-sky-500 bg-white font-semibold" 
+                            <input
+                              type="text"
+                              placeholder="Enter Firebase Auth Domain"
+                              value={fbAuthDomain}
+                              onChange={e => setFbAuthDomain(e.target.value)}
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold focus:outline-none focus:border-sky-500 bg-white font-semibold"
                             />
                           </div>
-                          
+
                           <div className="md:col-span-3 flex justify-end">
                             <button type="submit" className="bg-sky-100 hover:bg-sky-200 text-sky-800 font-extrabold px-5 py-2 rounded-lg text-xs transition flex items-center gap-1.5 shadow-sm">
                               <i className="fa-solid fa-floppy-disk"></i> Save Cloud Parameters
@@ -11475,13 +12397,13 @@
                       </div>
                       <div>
                         <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Outstanding Empty Jars Balance</label>
-                        <input 
-                          type="number" 
+                        <input
+                          type="number"
                           min="0"
-                          value={editCustomerEmpties} 
-                          onChange={e => setEditCustomerEmpties(Number(e.target.value))} 
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-bold bg-slate-50 focus:bg-white text-slate-800" 
-                          required 
+                          value={editCustomerEmpties}
+                          onChange={e => setEditCustomerEmpties(Number(e.target.value))}
+                          className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-bold bg-slate-50 focus:bg-white text-slate-800"
+                          required
                         />
                       </div>
                       <div className="flex gap-3 justify-center">
