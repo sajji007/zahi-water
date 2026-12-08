@@ -1,6 +1,6 @@
 {
   "name": "zahi-water-management",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Zahi Water Management - offline water plant software for Windows",
   "main": "main.cjs",
   "author": "Zahi Apps",
@@ -34,7 +34,6 @@
     },
     "win": {
       "target": [
-        "nsis",
         "portable"
       ],
       "icon": "build/icon.png"
@@ -50,7 +49,11 @@
     },
     "portable": {
       "artifactName": "Zahi-Water-Management-Portable-V${version}.${ext}"
-    }
+    },
+    "compression": "maximum",
+    "electronLanguages": [
+      "en-US"
+    ]
   },
   "dependencies": {
     "@aparajita/capacitor-biometric-auth": "^9.1.2",

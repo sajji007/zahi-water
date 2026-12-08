@@ -1,1 +1,1 @@
-window.MU_APP_VERSION = 'V1.4.1';
+window.MU_APP_VERSION = 'V1.5';

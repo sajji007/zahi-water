@@ -524,8 +524,9 @@
           return sum + amount(getUnitCost(product, line.unit || order?.unit || 'Pack')) * getLineDeliveredQty(line);
         }, 0);
         const inferredPaid = String(order?.paymentStatus || '').toLowerCase() === 'received' ? netSales : 0;
-        const paidAmount = Math.max(0, Math.min(netSales, amount(order?.paidAmount ?? order?.cashCollected ?? order?.receivedCash ?? order?.paid ?? inferredPaid)));
-        const channel = methodKind(order?.paymentMethod || order?.collectionMode, order?.paymentStatus);
+        const isPackage = /package/i.test(`${order?.paymentMethod || ''} ${order?.collectionMode || ''}`);
+        const paidAmount = isPackage ? 0 : Math.max(0, Math.min(netSales, amount(order?.paidAmount ?? order?.cashCollected ?? order?.receivedCash ?? order?.paid ?? inferredPaid)));
+        const channel = isPackage ? 'package' : methodKind(order?.paymentMethod || order?.collectionMode, order?.paymentStatus);
         return {
           grossSales, discount, manualDiscount, schemeDiscount, netSales, totalCost, paidAmount, channel,
           freeQty:lines.reduce((sum, line) => sum + getSchemeFreeQty(line), 0),
@@ -533,7 +534,8 @@
           netProfit:calculateProfit({ revenue:grossSales, cost:totalCost, manualDiscount, schemeDiscount }),
           cashPaid:channel === 'cash' ? paidAmount : 0,
           onlinePaid:channel === 'online' ? paidAmount : 0,
-          creditAmount:Math.max(0, netSales - paidAmount)
+          packageUsed:isPackage ? netSales : 0,
+          creditAmount:isPackage ? 0 : Math.max(0, netSales - paidAmount)
         };
       };
       const wholesaleMetrics = order => {
@@ -593,7 +595,7 @@
           cashInHand:0, cashAndBank:0, creditSales:0, outstandingCredit:0,
           expenses:0, cashExpenses:0, onlineExpenses:0, riderExpenses:0, counterCash:0, riderCashExpected:0, riderCashReceived:0, wholesaleSales:0, wholesaleCash:0, wholesaleOnline:0, wholesaleCredit:0,
           distributorSales:0, distributorCash:0, distributorOnline:0, distributorCredit:0, distributorRecovery:0, distributorOutstanding:0,
-          deliveredOrders:0, dispatchedOrders:0, pendingOrders:0
+          deliveredOrders:0, dispatchedOrders:0, pendingOrders:0, riderOrderCash:0, packageSales:0
         };
         uniqueRecords([...(orders || []), ...(archivedOrders || [])]).forEach(order => {
           if (inRange(order.date, startDate, endDate) && String(order.status || '').toLowerCase() === 'pending') summary.pendingOrders += 1;
@@ -604,8 +606,9 @@
           summary.netSales += metrics.netSales;
           summary.totalCost += metrics.totalCost;
           summary.netProfit += metrics.netProfit;
-          if (order.riderId) summary.riderCashExpected += metrics.cashPaid;
+          if (order.riderId) { summary.riderCashExpected += metrics.cashPaid; summary.riderOrderCash += metrics.cashPaid; }
           else { summary.cashSales += metrics.cashPaid; summary.counterCash += metrics.cashPaid; }
+          summary.packageSales += metrics.packageUsed || 0;
           summary.onlineSales += metrics.onlinePaid;
           summary.creditSales += metrics.creditAmount;
           if (isDelivered(order)) summary.deliveredOrders += 1;
@@ -1528,6 +1531,13 @@
       const [zxRateDraft, setZxRateDraft] = useState({});
       const [zxSchedDraft, setZxSchedDraft] = useState(null);
       const [zxBioReady, setZxBioReady] = useState(false);
+      const [khataTab, setKhataTab] = useState('statement');
+      const [zrRange, setZrRange] = useState({ key:'month', start:'', end:'' });
+      const [zrView, setZrView] = useState('smart');
+      const [zxLangOpen, setZxLangOpen] = useState(false);
+      const [zxLang, setZxLang] = useState(() => { try { return window.zahiStorage.getItem('zahi_lang') || 'ru'; } catch (e) { return 'ru'; } });
+      const [khataMonth, setKhataMonth] = useState('all');
+      const [khataPay, setKhataPay] = useState({ open:false, amount:'', mode:'Cash', riderId:'', note:'' });
       const [loginBusy, setLoginBusy] = useState('');
       const [loginPass2, setLoginPass2] = useState('');
       const [sidebarCollapsed, setSidebarCollapsed] = useState(() => zahiStorage.getItem('zahi_sidebar_collapsed') === '1');
@@ -4155,9 +4165,13 @@
                 }
 
                 const product = products.find(p => p.id === config.productId);
-                const billingValue = product ? product.retail * Number(config.qty) : 0;
+                const unitRate = zxRateFor(c, config.productId);
+                const billingValue = product ? unitRate * Number(config.qty) : 0;
 
                 addedOrders.push({
+                  rate: unitRate,
+                  totalBill: billingValue,
+                  returnedEmpties: Number(config.returnedEmpties) || 0,
                   id: genInvoiceId,
                   customerId: c.id,
                   customerName: c.name,
@@ -4189,7 +4203,9 @@
                 return {
                   ...c,
                   emptyGallons: Math.max(0, calculatedEmpties),
-                  creditBalance: c.creditBalance + additionalUdhaar
+                  creditBalance: (Number(c.creditBalance) || 0) + additionalUdhaar,
+                  lastDeliveryDate: checkinDate,
+                  updatedAt: new Date().toISOString()
                 };
               }
               return c;
@@ -6041,7 +6057,7 @@
         const previousPayment = orderToChange.paymentStatus;
         const customer = customers.find(c => c.id === orderToChange?.customerId);
         const product = products.find(p => p.id === orderToChange.product);
-        const orderValue = product ? product.retail * orderToChange.qty : 0;
+        const orderValue = orderToChange.totalBill !== undefined && orderToChange.totalBill !== null ? Number(orderToChange.totalBill) || 0 : (product ? (Number(orderToChange.rate) || product.retail) * orderToChange.qty : 0);
 
         triggerConfirmModal(
           "Confirm Status Override",
@@ -6066,8 +6082,9 @@
                 if (c.id === customer.id) {
                   return {
                     ...c,
-                    creditBalance: Math.max(0, c.creditBalance + duesAdjustment),
-                    emptyGallons: Math.max(0, c.emptyGallons + jarAdjustment)
+                    creditBalance: (Number(c.creditBalance) || 0) + duesAdjustment,
+                    emptyGallons: Math.max(0, (Number(c.emptyGallons) || 0) + jarAdjustment),
+                    updatedAt: new Date().toISOString()
                   };
                 }
                 return c;
@@ -6694,7 +6711,7 @@
         };
         setPayments(prev => [...prev, paymentRecord]);
         setDepositSlipCounter(prev => prev + 1);
-        setCustomers(prev => prev.map(c => c.id === customerObj.id ? { ...c, creditBalance: newBalance } : c));
+        setCustomers(prev => prev.map(c => c.id === customerObj.id ? { ...c, creditBalance: newBalance, updatedAt: new Date().toISOString() } : c));
         handlePrintInvoice({
           id: paymentId,
           receiptTitle: 'CASH DEPOSIT SLIP',
@@ -7090,7 +7107,8 @@
 
         const customer = customers.find(c => c.id === activeOrderToSettle?.customerId);
         const product = products.find(p => p.id === activeOrderToSettle.product);
-        const billingValue = product ? product.retail * activeOrderToSettle.qty : 0;
+        const unitRate = Number(activeOrderToSettle.rate) || zxRateFor(customer, activeOrderToSettle.product);
+        const billingValue = product ? unitRate * activeOrderToSettle.qty : 0;
         const recoveryAmount = Number(settlementRecoveryAmount) || 0;
         if (recoveryAmount < 0 || (customer && recoveryAmount > Number(customer.creditBalance || 0))) {
           triggerToast("Recovery cannot exceed the customer's current outstanding dues.", "error");
@@ -7113,6 +7131,10 @@
           riderId: selectedRider.id,
           riderName: selectedRider.name,
           deliveredAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          rate: unitRate,
+          totalBill: billingValue,
+          returnedEmpties: Number(returnedEmptiesCount) || 0,
           cashCollected: settlePaymentType === 'Received' ? billingValue : 0,
           recoveryCollected: recoveryAmount
         } : o));
@@ -7131,7 +7153,9 @@
               return {
                 ...c,
                 emptyGallons: Math.max(0, calculatedEmpties),
-                creditBalance: Math.max(0, Number(c.creditBalance || 0) + extraUdhaar - recoveryAmount)
+                creditBalance: Number(c.creditBalance || 0) + extraUdhaar - recoveryAmount,
+                lastDeliveryDate: checkinDate,
+                updatedAt: new Date().toISOString()
               };
             }
             return c;
@@ -7139,13 +7163,20 @@
         }
 
         if (customer && recoveryAmount > 0) {
+          const prevBal = Number(customer.creditBalance || 0) + (settlePaymentType === 'Pending' ? billingValue : 0);
           setPayments(prev => [...prev, {
             id: `P-${Date.now()}`,
             customerId: customer.id,
             customerName: customer.name,
+            customerPhone: customer.phone || 'N/A',
             amount: recoveryAmount,
             notes: `Collected by rider ${selectedRider.name} during delivery ${oId}`,
             date: checkinDate,
+            time: formatReceiptTime(),
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            previousBalance: prevBal,
+            newBalance: prevBal - recoveryAmount,
             staff: currentUser.user,
             collectionMode: settlePaymentType === 'Online' ? 'Rider Online' : 'Rider Cash',
             paymentMethod: settlePaymentType === 'Online' ? 'Online' : 'Cash',
@@ -8377,6 +8408,68 @@
         if (!ids.length) return triggerToast('In mein se kisi ka phone number nahi.', 'info');
         setMRemind({ ids, idx:0, kind });
       };
+      // ===== Customer statement (bank style): every line = bill (+) or jama (−), running baqi =====
+      // Opening = whatever balance existed before the first recorded entry, so the last line always equals the live balance.
+      const zxOrderBill = (o) => {
+        if (o.totalBill !== undefined && o.totalBill !== null && o.totalBill !== '') return Number(o.totalBill) || 0;
+        const p = products.find(x => x.id === o.product);
+        return (Number(o.rate) || Number(p?.retail) || 0) * (Number(o.qty) || 0);
+      };
+      const zxOrderPaid = (o, bill) => {
+        const m = `${o.paymentMethod || ''} ${o.collectionMode || ''}`.toLowerCase();
+        if (m.includes('package')) return 0;
+        if (String(o.paymentStatus) === 'Received') return bill;
+        return Math.min(bill, Math.max(0, Number(o.paidAmount) || 0));
+      };
+      const zxStatement = (c, monthKey = 'all') => {
+        const rows = [];
+        zxAllOrders().filter(o => o.customerId === c.id && o.status === 'Delivered').forEach(o => {
+          const bill = zxOrderBill(o);
+          const paid = zxOrderPaid(o, bill);
+          const [code, , label] = zmPayCode(o);
+          const p = products.find(x => x.id === o.product);
+          const back = o.returnedEmpties !== undefined ? Number(o.returnedEmpties) || 0 : null;
+          rows.push({ key:`o-${o.id}`, kind:'order', date:o.date, stamp:o.createdAt || o.assignedAt || o.updatedAt || o.date, title:`${Number(o.qty) || 0} × ${p?.name || 'Pani'}`, sub:[label, o.riderName, back !== null && o.product === 'prod-19l' ? `${back} khali wapas` : '', o.id].filter(Boolean).join(' · '), code, bill, paid, net:bill - paid, ref:o });
+        });
+        payments.filter(pm => pm.customerId === c.id && pm.deleted !== true).forEach(pm => {
+          const amount = Number(pm.amount) || 0;
+          rows.push({ key:`p-${pm.id}`, kind:'payment', date:pm.date, stamp:pm.createdAt || pm.date, title:pm.packageBottles ? `Package jama (${pm.packageBottles} bottle)` : 'Payment jama', sub:[pm.paymentMethod || pm.collectionMode, pm.riderName ? `rider ${pm.riderName}` : '', pm.staff ? `wusool: ${pm.staff}` : '', pm.time, pm.id].filter(Boolean).join(' · '), code:'J', bill:0, paid:amount, net:-amount, ref:pm });
+        });
+        rows.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.stamp || '').localeCompare(String(b.stamp || '')));
+        const live = Number(c.creditBalance) || 0;
+        const totalNet = rows.reduce((t, r) => t + r.net, 0);
+        let running = live - totalNet; // opening before first entry
+        const openingAll = running;
+        rows.forEach(r => { running += r.net; r.balance = running; });
+        const months = [...new Set(rows.map(r => String(r.date || '').slice(0, 7)).filter(Boolean))].sort().reverse();
+        let shown = rows, opening = openingAll;
+        if (monthKey !== 'all') {
+          const before = rows.filter(r => String(r.date || '').slice(0, 7) < monthKey);
+          opening = before.length ? before[before.length - 1].balance : openingAll;
+          shown = rows.filter(r => String(r.date || '').slice(0, 7) === monthKey);
+        }
+        const bill = shown.reduce((t, r) => t + r.bill, 0);
+        const paid = shown.reduce((t, r) => t + r.paid, 0);
+        const closing = shown.length ? shown[shown.length - 1].balance : opening;
+        return { rows:shown, opening, bill, paid, closing, months, live };
+      };
+      const zxQuickPayment = (c) => {
+        const amount = Math.round(Number(khataPay.amount) || 0);
+        if (amount <= 0) return triggerToast('Sahi raqam likhein.', 'error');
+        const rider = khataPay.mode === 'Rider Cash' ? activeRiders.find(r => r.id === khataPay.riderId) : null;
+        if (khataPay.mode === 'Rider Cash' && !rider) return triggerToast('Rider chunein jis ne paise liye.', 'error');
+        const stamp = new Date().toISOString();
+        const previousBalance = Number(c.creditBalance) || 0;
+        const newBalance = calcLedgerBalance(previousBalance, 0, amount);
+        const paymentId = formatDepositSlipId(depositSlipCounter);
+        setPayments(prev => [...prev, { id:paymentId, recordNo:createSequenceId('REC', payments), customerId:c.id, customerName:c.name, customerPhone:c.phone || 'N/A', amount, date:checkinDate, time:formatReceiptTime(), createdAt:stamp, updatedAt:stamp, notes:khataPay.note || 'Khata se wusooli', staff:currentUser?.user || '', collectionMode:khataPay.mode, paymentMethod:khataPay.mode === 'Online' ? 'Online' : 'Cash', collectionSource:khataPay.mode === 'Rider Cash' ? 'Rider' : (khataPay.mode === 'Online' ? 'Online' : 'Counter'), riderId:rider?.id || '', riderName:rider?.name || '', previousBalance, newBalance }]);
+        setDepositSlipCounter(prev => prev + 1);
+        setCustomers(prev => prev.map(x => x.id === c.id ? { ...x, creditBalance:newBalance, updatedAt:stamp } : x));
+        recordActivity('Payment jama', 'Khata', `${c.name}: ${zxRs(amount)} (${khataPay.mode})`);
+        setKhataPay({ open:false, amount:'', mode:'Cash', riderId:'', note:'' });
+        triggerToast(`${c.name}: ${zxRs(amount)} jama. Ab baqi ${zxRs(newBalance)}.`, 'success');
+      };
+
       // Rider "Jama karwaya" (submitted) → Admin "Verify".
       const zxRiderSubmit = (row, date) => {
         const amount = Math.max(0, Number(row.cashInHand) || 0);
@@ -8438,6 +8531,7 @@
         setTimeout(() => { try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch (error) { triggerToast('Print nahi ho saka.', 'error'); } setTimeout(() => frame.remove(), 2000); }, 300);
       };
       const zxOpenKhata = (customer) => {
+        setKhataTab('statement'); setKhataMonth('all'); setKhataPay({ open:false, amount:'', mode:'Cash', riderId:'', note:'' });
         if (!customer) return;
         if (!canOpenTab('customers')) return triggerToast('Customers ki permission nahi hai.', 'error');
         setGuaranteeDraft(String(Number(customer.securityDeposit) || 0));
@@ -8524,6 +8618,9 @@
         return () => { try { handle?.remove(); } catch (e) { /* ignore */ } };
       }, []);
 
+      useEffect(() => { if (window.zahiI18n && window.zahiI18n.get() !== zxLang) window.zahiI18n.set(zxLang); }, [zxLang]);
+      const zxChooseLang = (code) => { setZxLang(code); try { window.zahiStorage.setItem('zahi_lang', code); } catch (e) { /* ignore */ } window.zahiI18n?.set(code); setZxLangOpen(false); };
+
       // PC keyboard: type the PIN with number keys, Backspace to erase.
       useEffect(() => {
         const active = pinSetup ? 'setup' : (!currentUser && loginMode === 'pin' && deviceAccounts.length) ? 'login' : '';
@@ -8571,6 +8668,7 @@
             {zxKeypad(zxPinLoginDigit, zxBioReady ? <button type="button" className="is-bio" onClick={() => zxBioLogin(sel)} aria-label="Fingerprint"><i className="fa-solid fa-fingerprint"></i></button> : null)}
             <div className="zx-pin-foot">
               <button type="button" onClick={() => { setLoginMode('email'); setLoginUser(sel.email || ''); setLoginError(''); }}>PIN bhool gaye? Email se login</button>
+              <div className="zx-pin-lang" data-no-i18n>{[['ru', 'Roman'], ['en', 'English'], ['ur', 'اردو']].map(([code, l]) => <button type="button" key={code} className={zxLang === code ? 'is-on' : ''} onClick={() => zxChooseLang(code)}>{l}</button>)}</div>
               <span>Zahi Water Management · {APP_VERSION}</span>
             </div>
           </div>
@@ -8690,7 +8788,7 @@
         return (
           <div className="zm">
             {zmHead(`${zmDateLabel(checkinDate)} · ${zmShortName(currentUser?.user)}`, 'Aaj ki List', <>{zmSyncChip()}{zmLockChip()}</>)}
-            {zmStats(showMoney ? [['Sale', zmNum(sum.netSales)], ['Cash', zmNum(sum.cashSales + sum.riderCashExpected), 'is-green'], ['Online', zmNum(sum.onlineSales), 'is-blue'], ['Udhaar', zmNum(sum.creditSales), 'is-amber']] : [['Baqi', pendingCount, 'is-amber'], ['Ho gaye', doneCount, 'is-green'], ['Kul', sortedRouteCustomers.length]])}
+            {zmStats(showMoney ? [['Sale', zmNum(sum.netSales)], ['Cash', zmNum(sum.cashSales + sum.riderOrderCash), 'is-green'], ['Online', zmNum(sum.onlineSales), 'is-blue'], ['Udhaar', zmNum(sum.creditSales), 'is-amber']] : [['Baqi', pendingCount, 'is-amber'], ['Ho gaye', doneCount, 'is-green'], ['Kul', sortedRouteCustomers.length]])}
             {stale && !isStaffSession && <div className="zm-alert is-amber"><i className="fa-solid fa-triangle-exclamation"></i><div><b>{zmDateLabel(checkinDate)} ka din band nahi hua</b><span>Aaj {zmDateLabel(today)} hai. Pehle pichla din band karein taa ke entries sahi tareekh par jayein.</span></div><button type="button" onClick={handleTriggerDayClose}>Din Band</button></div>}
             {stale && isStaffSession && <div className="zm-alert is-amber"><i className="fa-solid fa-triangle-exclamation"></i><div><b>Tareekh {zmDateLabel(checkinDate)} par hai</b><span>Admin se kahein ke pichla din band kare.</span></div></div>}
             <div className="zm-pad">
@@ -8794,12 +8892,13 @@
               {(mRegTab === 'roz' || mRegTab === 'munafa') && <div className="zm-datebar"><button type="button" onClick={() => shift(-1)}><i className="fa-solid fa-chevron-left"></i></button><input type="date" value={date} max={checkinDate} onChange={e => e.target.value && setMRegDate(e.target.value > checkinDate ? checkinDate : e.target.value)} /><button type="button" disabled={date >= checkinDate} onClick={() => shift(1)}><i className="fa-solid fa-chevron-right"></i></button></div>}
               {mRegTab === 'roz' && <>
                 <div className="zm-ledger">
-                  <div className="zm-ledger-sum">{[['SALE', sum.netSales, ''], ['CASH', sum.cashSales + sum.riderCashExpected, 'is-green'], ['ONLINE', sum.onlineSales, 'is-blue'], ['UDHAAR', sum.creditSales, 'is-amber']].map(([l, v, t]) => <div key={l}><span>{l}</span><b className={t}>{zmNum(v)}</b></div>)}</div>
+                  <div className="zm-ledger-sum">{[['SALE', sum.netSales, ''], ['CASH', sum.cashSales + sum.riderOrderCash, 'is-green'], ['ONLINE', sum.onlineSales, 'is-blue'], ['UDHAAR', sum.creditSales, 'is-amber']].map(([l, v, t]) => <div key={l}><span>{l}</span><b className={t}>{zmNum(v)}</b></div>)}</div>
                   <div className="zm-lrow is-head"><span>Customer</span><span>Btl</span><span>Raqam</span><span>·</span><span>Baqi</span></div>
                   {dayOrders.map(o => { const [code, tone] = zmPayCode(o); const due = custDue(o.customerId); return <div key={o.id} className={`zm-lrow ${o.status === 'Cancelled' ? 'is-off' : ''}`} onClick={() => { const c = customers.find(x => x.id === o.customerId); if (c) zxOpenKhata(c); }}><span className="zm-lname">{custName(o.customerId, o.customerName)}</span><span>{o.qty}</span><span>{zmNum(zmOrderAmount(o))}</span><span><i className={`zm-code ${tone}`}>{code}</i></span><span className={due > 0 ? 'is-amber' : ''}>{zmNum(due)}</span></div>; })}
                   {!dayOrders.length && <div className="zm-empty is-small">Is din koi delivery nahi</div>}
                   <div className="zm-lrow is-total"><span>Total ({dayOrders.filter(o => o.status === 'Delivered').length})</span><span>{totals.btl}</span><span>{zmNum(totals.amt)}</span><span></span><span></span></div>
                 </div>
+                {sum.packageSales > 0 && <p className="zm-hint">Package se di gayi bottles: {zxRs(sum.packageSales)} (paise pehle se jama hain, is liye udhaar mein nahi)</p>}
                 <div className="zm-legend"><span><i className="zm-code is-c">C</i>Cash</span><span><i className="zm-code is-o">O</i>Online</span><span><i className="zm-code is-u">U</i>Udhaar</span>{zxFeat('package') && <span><i className="zm-code is-p">P</i>Package</span>}</div>
                 {dayPays.length > 0 && <div className="zm-box"><h3>Wusooli (payments)</h3>{dayPays.map(p => <div key={p.id} className="zm-line"><span>{p.customerName}<small>{p.paymentMethod || p.collectionMode}{p.riderName ? ` · ${p.riderName}` : ''}{p.packageBottles ? ` · package ${p.packageBottles}` : ''}</small></span><b className="is-green">{zxRs(p.amount)}</b></div>)}<div className="zm-line is-total"><span>Kul wusooli</span><b>{zxRs(dayPays.reduce((t, p) => t + (Number(p.amount) || 0), 0))}</b></div></div>}
                 {dayExp.length > 0 && !isStaffSession && <div className="zm-box"><h3>Kharche</h3>{dayExp.map(e => <div key={e.id} className="zm-line"><span>{e.category || e.title || e.description || 'Kharcha'}<small>{e.notes || e.paymentMethod || ''}</small></span><b className="is-red">{zxRs(e.amount)}</b></div>)}<div className="zm-line is-total"><span>Kul kharche</span><b>{zxRs(sum.expenses)}</b></div></div>}
@@ -8846,6 +8945,128 @@
         );
       };
 
+
+      // ===================== V1.5 SMART REPORTS =====================
+      const zrRangeDates = () => {
+        const today = getLocalISODate();
+        const d = new Date(`${today}T12:00:00`);
+        const iso = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+        if (zrRange.key === 'today') return [today, today];
+        if (zrRange.key === 'yesterday') { const y = shiftDateValue(today, -1); return [y, y]; }
+        if (zrRange.key === 'week') return [shiftDateValue(today, -6), today];
+        if (zrRange.key === 'month') return [`${today.slice(0, 7)}-01`, today];
+        if (zrRange.key === 'lastmonth') { const first = new Date(d.getFullYear(), d.getMonth() - 1, 1); const last = new Date(d.getFullYear(), d.getMonth(), 0); return [iso(first), iso(last)]; }
+        return [zrRange.start || today, zrRange.end || today];
+      };
+      const zrPct = (now, before) => { if (!before) return now ? null : 0; return Math.round((now - before) / Math.abs(before) * 100); };
+      const renderSmartReports = () => {
+        const [start, end] = zrRangeDates();
+        const days = Math.max(1, zxDaysBetween(start, end) + 1);
+        const pEnd = shiftDateValue(start, -1), pStart = shiftDateValue(start, -days);
+        const cur = businessCalculationEngine.summarizeRange(start, end);
+        const prev = businessCalculationEngine.summarizeRange(pStart, pEnd);
+        const inR = (dt, a, b) => String(dt || '') >= a && String(dt || '') <= b;
+        const all = zxAllOrders();
+        const delivered = all.filter(o => o.status === 'Delivered' && inR(o.date, start, end));
+        const deliveredPrev = all.filter(o => o.status === 'Delivered' && inR(o.date, pStart, pEnd));
+        const bottles = delivered.reduce((t, o) => t + (Number(o.qty) || 0), 0);
+        const bottlesPrev = deliveredPrev.reduce((t, o) => t + (Number(o.qty) || 0), 0);
+        const custById = new Map(customers.map(c => [c.id, c]));
+        // per customer / route / rider
+        const byCust = new Map(), byRoute = new Map(), byRider = new Map();
+        delivered.forEach(o => {
+          const amt = zxOrderBill(o); const q = Number(o.qty) || 0;
+          const c = custById.get(o.customerId);
+          const ck = o.customerId || o.customerName || 'walk-in';
+          const cr = byCust.get(ck) || { name:c?.name || o.customerName || 'Counter', bottles:0, sale:0, n:0 }; cr.bottles += q; cr.sale += amt; cr.n += 1; byCust.set(ck, cr);
+          const route = c?.area || (o.isCounterSale ? 'Counter' : 'Route nahi');
+          const rr = byRoute.get(route) || { name:route, bottles:0, sale:0, homes:new Set() }; rr.bottles += q; rr.sale += amt; rr.homes.add(ck); byRoute.set(route, rr);
+          if (o.riderId) { const rd = byRider.get(o.riderId) || { name:o.riderName || o.riderId, bottles:0, sale:0, n:0 }; rd.bottles += q; rd.sale += amt; rd.n += 1; byRider.set(o.riderId, rd); }
+        });
+        const topCust = [...byCust.values()].sort((a, b) => b.bottles - a.bottles).slice(0, 5);
+        const routes = [...byRoute.values()].sort((a, b) => b.sale - a.sale);
+        const riders = [...byRider.values()].sort((a, b) => b.bottles - a.bottles);
+        const lastDel = zxLastDeliveryMap();
+        const lastPay = {}; payments.filter(p => p.deleted !== true).forEach(p => { if (String(p.date || '') > String(lastPay[p.customerId] || '')) lastPay[p.customerId] = p.date; });
+        const today = getLocalISODate();
+        const dueList = customers.filter(c => c.deleted !== true && Number(c.creditBalance) > 0).sort((a, b) => Number(b.creditBalance) - Number(a.creditBalance));
+        const totalDue = dueList.reduce((t, c) => t + Number(c.creditBalance), 0);
+        const inactive = customers.filter(c => c.deleted !== true && c.activeStatus && (!lastDel[c.id] || zxDaysBetween(lastDel[c.id], today) >= 15));
+        const jarsOut = customers.reduce((t, c) => t + Math.max(0, Number(c.emptyGallons) || 0), 0);
+        const limit = Math.max(1, Number(companySettings?.bottleAlertLimit) || 5);
+        const jarHeavy = customers.filter(c => (Number(c.emptyGallons) || 0) >= limit);
+        const riderDiffs = handovers.filter(h => h.kind === 'rider' && inR(h.date, start, end) && Number(h.difference) && h.deleted !== true);
+        // daily series
+        const series = Array.from({ length:Math.min(days, 62) }, (_, i) => shiftDateValue(end, -i)).reverse().map(dt => { const x = businessCalculationEngine.summarizeRange(dt, dt); return { dt, sale:x.netSales, profit:x.netProfit }; });
+        const best = series.reduce((b, r) => r.sale > (b?.sale ?? -1) ? r : b, null);
+        const maxSale = Math.max(1, ...series.map(r => r.sale));
+        const cashIn = cur.cashSales + cur.riderOrderCash + cur.onlineSales + cur.recovery;
+        const udhaarNet = cur.creditSales - cur.recovery;
+        // insights (plain sentences)
+        const tips = [];
+        const salePct = zrPct(cur.netSales, prev.netSales);
+        if (salePct !== null && prev.netSales) tips.push({ tone:salePct >= 0 ? 'good' : 'bad', icon:salePct >= 0 ? 'fa-arrow-trend-up' : 'fa-arrow-trend-down', text:`Sale pichle isi muddat se ${Math.abs(salePct)}% ${salePct >= 0 ? 'zyada' : 'kam'} hai (${zxRs(cur.netSales)} vs ${zxRs(prev.netSales)}).` });
+        if (udhaarNet > 0) tips.push({ tone:'bad', icon:'fa-scale-unbalanced', text:`Is muddat mein naya udhaar ${zxRs(cur.creditSales)} diya, wusooli sirf ${zxRs(cur.recovery)} — udhaar ${zxRs(udhaarNet)} barh gaya.` });
+        else if (cur.recovery > 0) tips.push({ tone:'good', icon:'fa-hand-holding-dollar', text:`Wusooli (${zxRs(cur.recovery)}) naye udhaar (${zxRs(cur.creditSales)}) se zyada — kul udhaar ${zxRs(-udhaarNet)} kam hua.` });
+        const lateDue = dueList.filter(c => !lastPay[c.id] || zxDaysBetween(lastPay[c.id], today) >= 14);
+        if (lateDue.length) tips.push({ tone:'bad', icon:'fa-clock', text:`${lateDue.length} udhaar wale customers ne 2 hafte se payment nahi di. Sab se zyada: ${lateDue[0].name} — ${zxRs(lateDue[0].creditBalance)}${lastPay[lateDue[0].id] ? ` (aakhri payment ${zxDaysBetween(lastPay[lateDue[0].id], today)} din pehle)` : ' (kabhi payment nahi)'}.` });
+        if (inactive.length) tips.push({ tone:'warn', icon:'fa-user-clock', text:`${inactive.length} active customers 15 din se zyada se nahi aaye${inactive[0] ? `, maslan ${inactive.slice(0, 3).map(c => c.name).join(', ')}` : ''}. Rabta karein.` });
+        if (routes[0] && routes.length > 1) tips.push({ tone:'good', icon:'fa-route', text:`Sab se achha route: ${routes[0].name} — ${zxRs(routes[0].sale)} sale, ${routes[0].bottles} bottle.` });
+        if (topCust[0]) tips.push({ tone:'good', icon:'fa-star', text:`Sab se zyada bottle lene wale: ${topCust[0].name} (${topCust[0].bottles} bottle, ${zxRs(topCust[0].sale)}).` });
+        if (riders[0]) tips.push({ tone:'good', icon:'fa-motorcycle', text:`Sab se zyada delivery: ${riders[0].name} — ${riders[0].n} ghar, ${riders[0].bottles} bottle.` });
+        if (best && days > 1 && best.sale > 0) tips.push({ tone:'info', icon:'fa-calendar-check', text:`Sab se achha din: ${zmDateLabel(best.dt)} — ${zxRs(best.sale)}.` });
+        if (cur.netSales > 0 && cur.expenses / cur.netSales > 0.3) tips.push({ tone:'bad', icon:'fa-receipt', text:`Kharche sale ke ${Math.round(cur.expenses / cur.netSales * 100)}% hain — yeh zyada hai, kharche check karein.` });
+        if (jarHeavy.length) tips.push({ tone:'warn', icon:'fa-recycle', text:`${jarHeavy.length} customers ke paas ${limit}+ khali bottles hain (kul bahar: ${jarsOut}). Wapas mangwayein.` });
+        if (riderDiffs.length) tips.push({ tone:'bad', icon:'fa-triangle-exclamation', text:`${riderDiffs.length} dafa rider cash mein farq aaya (kul ${zxRs(riderDiffs.reduce((t, h) => t + Number(h.difference), 0))}).` });
+        if (!tips.length) tips.push({ tone:'info', icon:'fa-circle-info', text:'Is muddat mein abhi itna data nahi ke koi khaas baat bata saken.' });
+        const kpis = [
+          ['Sale', cur.netSales, prev.netSales, 'fa-sack-dollar', true],
+          ['Bottles', bottles, bottlesPrev, 'fa-bottle-water', false],
+          ['Paise aaye', cashIn, prev.cashSales + prev.riderOrderCash + prev.onlineSales + prev.recovery, 'fa-wallet', true],
+          ['Naya udhaar', cur.creditSales, prev.creditSales, 'fa-file-invoice-dollar', true, true],
+          ['Kharche', cur.expenses, prev.expenses, 'fa-receipt', true, true],
+          ...(isStaffSession ? [] : [['Munafa', cur.netProfit, prev.netProfit, 'fa-chart-line', true]])
+        ];
+        const exportReport = () => zxExportCsv(`Report-${start}-to-${end}`, [
+          ['Report', `${start} se ${end}`], [],
+          ['Cheez', 'Is muddat', 'Pichli muddat'], ...kpis.map(k => [k[0], Math.round(k[1]), Math.round(k[2])]), ['Wusooli', Math.round(cur.recovery), Math.round(prev.recovery)], [],
+          ['Baatein'], ...tips.map(t => [t.text]), [],
+          ['Tareekh', 'Sale', 'Munafa'], ...series.map(r => [r.dt, Math.round(r.sale), Math.round(r.profit)]), [],
+          ['Route', 'Sale', 'Bottle', 'Customers'], ...routes.map(r => [r.name, Math.round(r.sale), r.bottles, r.homes.size]), [],
+          ['Top customer', 'Bottle', 'Sale'], ...topCust.map(c => [c.name, c.bottles, Math.round(c.sale)]), [],
+          ['Rider', 'Ghar', 'Bottle', 'Sale'], ...riders.map(r => [r.name, r.n, r.bottles, Math.round(r.sale)]), [],
+          ['Udhaar customer', 'Baqi', 'Aakhri payment'], ...dueList.slice(0, 50).map(c => [c.name, c.creditBalance, lastPay[c.id] || ''])
+        ]);
+        const split = [['Cash', cur.cashSales + cur.riderOrderCash, 'is-c'], ['Online', cur.onlineSales, 'is-o'], ['Udhaar', cur.creditSales, 'is-u'], ['Package', cur.packageSales, 'is-p']].filter(x => x[1] > 0);
+        const splitTotal = Math.max(1, split.reduce((t, x) => t + x[1], 0));
+        return (
+          <div className="zr2">
+            <div className="zr2-bar">
+              <div className="zr2-chips">{[['today', 'Aaj'], ['yesterday', 'Kal'], ['week', '7 din'], ['month', 'Is mahina'], ['lastmonth', 'Pichla mahina'], ['custom', 'Apni tareekh']].map(([k, l]) => <button type="button" key={k} className={zrRange.key === k ? 'is-on' : ''} onClick={() => setZrRange(r => ({ ...r, key:k, start:r.start || start, end:r.end || end }))}>{l}</button>)}</div>
+              {zrRange.key === 'custom' && <div className="zr2-dates"><input type="date" value={zrRange.start || start} onChange={e => setZrRange(r => ({ ...r, start:e.target.value }))} /><span>se</span><input type="date" value={zrRange.end || end} onChange={e => setZrRange(r => ({ ...r, end:e.target.value }))} /></div>}
+              <span className="zr2-range">{zmDateLabel(start)}{start !== end ? ` – ${zmDateLabel(end)}` : ''} · muqabla pichle {days} din se</span>
+              {zxFeat('export') && <button type="button" className="zr2-xl" onClick={exportReport}><i className="fa-solid fa-file-excel"></i>Excel</button>}
+            </div>
+            <div className="zr2-kpis">{kpis.map(([label, now, before, icon, money, lowerBetter]) => { const pct = zrPct(now, before); const up = pct !== null && pct > 0; const good = pct === null || pct === 0 ? null : (lowerBetter ? !up : up); return (
+              <div key={label} className="zr2-kpi"><span className="zr2-kpi-i"><i className={`fa-solid ${icon}`}></i></span><small>{label}</small><b>{money ? zxRs(now) : Math.round(now).toLocaleString()}</b><em className={good === null ? '' : good ? 'is-good' : 'is-bad'}>{pct === null ? 'naya' : pct === 0 ? 'barabar' : `${up ? '▲' : '▼'} ${Math.abs(pct)}%`}<span> pichli: {money ? zxRs(before) : Math.round(before).toLocaleString()}</span></em></div>
+            ); })}</div>
+            <div className="zr2-grid">
+              <div className="zr2-card zr2-tips"><h3><i className="fa-solid fa-wand-magic-sparkles"></i>Aap ke kaarobar ki baatein</h3>{tips.map((t, i) => <div key={i} className={`zr2-tip is-${t.tone}`}><i className={`fa-solid ${t.icon}`}></i><span>{t.text}</span></div>)}</div>
+              <div className="zr2-card"><h3><i className="fa-solid fa-chart-column"></i>Roz ki sale{!isStaffSession ? ' aur munafa' : ''}</h3>
+                <div className="zr2-chart">{series.map(r => <div key={r.dt} className="zr2-col" title={`${r.dt}: sale ${zxRs(r.sale)}, munafa ${zxRs(r.profit)}`}><i style={{ height:`${Math.max(2, r.sale / maxSale * 100)}%` }}></i>{!isStaffSession && <em style={{ height:`${Math.max(0, r.profit / maxSale * 100)}%` }}></em>}<span>{series.length <= 14 ? Number(r.dt.slice(8)) : (Number(r.dt.slice(8)) % 5 === 1 ? Number(r.dt.slice(8)) : '')}</span></div>)}</div>
+                {split.length > 0 && <><div className="zm-split mt-3">{split.map(x => <i key={x[0]} className={x[2]} style={{ width:`${x[1] / splitTotal * 100}%` }}></i>)}</div><div className="zr2-legend">{split.map(x => <span key={x[0]}><i className={x[2]}></i>{x[0]} {zxRs(x[1])}</span>)}</div></>}
+              </div>
+              <div className="zr2-card"><h3><i className="fa-solid fa-star"></i>Top customers</h3>{topCust.map((c, i) => <div key={c.name + i} className="zr2-line"><span><b>{i + 1}. {c.name}</b><small>{c.n} delivery</small></span><span>{c.bottles} btl</span><b>{zxRs(c.sale)}</b></div>)}{!topCust.length && <p className="zr2-empty">Koi delivery nahi</p>}</div>
+              <div className="zr2-card"><h3><i className="fa-solid fa-file-invoice-dollar"></i>Sab se zyada udhaar <small>kul {zxRs(totalDue)}</small></h3>{dueList.slice(0, 6).map(c => <div key={c.id} className="zr2-line is-click" onClick={() => zxOpenKhata(c)}><span><b>{c.name}</b><small>{lastPay[c.id] ? `aakhri payment ${zxDaysBetween(lastPay[c.id], today)} din pehle` : 'kabhi payment nahi'}</small></span><b className="is-red">{zxRs(c.creditBalance)}</b></div>)}{!dueList.length && <p className="zr2-empty">Kisi ka udhaar nahi</p>}</div>
+              <div className="zr2-card"><h3><i className="fa-solid fa-route"></i>Routes</h3>{routes.map(r => <div key={r.name} className="zr2-line"><span><b>{r.name}</b><small>{r.homes.size} customers</small></span><span>{r.bottles} btl</span><b>{zxRs(r.sale)}</b></div>)}{!routes.length && <p className="zr2-empty">Koi delivery nahi</p>}</div>
+              <div className="zr2-card"><h3><i className="fa-solid fa-motorcycle"></i>Riders</h3>{riders.map(r => <div key={r.name} className="zr2-line"><span><b>{r.name}</b><small>{r.n} ghar</small></span><span>{r.bottles} btl</span><b>{zxRs(r.sale)}</b></div>)}{!riders.length && <p className="zr2-empty">Rider ki koi delivery nahi</p>}</div>
+              <div className="zr2-card"><h3><i className="fa-solid fa-bell"></i>Khatre ki ghanti</h3>
+                {[[inactive.length, `${inactive.length} customers 15+ din se nahi aaye`, 'fa-user-clock'], [lateDue.length, `${lateDue.length} udhaar wale 2 hafte se payment nahi`, 'fa-clock'], [jarHeavy.length, `${jarHeavy.length} customers ke paas ${limit}+ khali bottle`, 'fa-recycle'], [riderDiffs.length, `${riderDiffs.length} rider cash farq`, 'fa-triangle-exclamation'], [cur.netSales > 0 && cur.expenses / cur.netSales > 0.3 ? 1 : 0, 'Kharche sale ke 30% se zyada', 'fa-receipt']].map(([n, t, ic]) => <div key={t} className={`zr2-alert ${n ? 'is-on' : ''}`}><i className={`fa-solid ${n ? ic : 'fa-circle-check'}`}></i>{n ? t : t.replace(/^\d+ /, '0 ')}</div>)}
+              </div>
+            </div>
+          </div>
+        );
+      };
       // "udhaar 1000 se zyada", "bottle 3+", "15 din", names, phone, area — all in one search box.
       const zmParseSmart = (text) => {
         let t = ` ${String(text || '').toLowerCase()} `;
@@ -8951,7 +9172,7 @@
         const jama = rows.filter(r => stageOf(r) === 1).reduce((t, r) => t + (Number(subOf(r)?.amount) || 0), 0);
         const verified = rows.filter(r => stageOf(r) === 2).reduce((t, r) => t + (Number(r.receivedCash) || 0), 0);
         const counter = sum.counterCash + sum.cashRecovery;
-        const cashAll = sum.cashSales + sum.riderCashExpected;
+        const cashAll = sum.cashSales + sum.riderOrderCash;
         const totalSplit = Math.max(1, cashAll + sum.onlineSales + sum.creditSales);
         const ym = date.slice(0, 7);
         const perBottle = Number(companySettings?.riderPerBottle) || 0;
@@ -9015,7 +9236,7 @@
                 <div className="zm-modal">
                   <div className="zm-modal-head"><i className="fa-solid fa-moon"></i><div><h3>Din Band Karein</h3><p>{zmDateLabel(date)}</p></div></div>
                   <div className="zm-modal-body">
-                    {[['Deliveries', `${delivered.length} ghar · ${bottles} bottle`], ['Sale', zxRs(sum.netSales)], ['Cash', zxRs(sum.cashSales + sum.riderCashExpected)], ['Online', zxRs(sum.onlineSales)], ['Udhaar', zxRs(sum.creditSales)], ['Wusooli', zxRs(sum.recovery)], ['Kharche', zxRs(sum.expenses)]].map(([l, v]) => <div key={l} className="zm-line"><span>{l}</span><b>{v}</b></div>)}
+                    {[['Deliveries', `${delivered.length} ghar · ${bottles} bottle`], ['Sale', zxRs(sum.netSales)], ['Cash', zxRs(sum.cashSales + sum.riderOrderCash)], ['Online', zxRs(sum.onlineSales)], ['Udhaar', zxRs(sum.creditSales)], ['Wusooli', zxRs(sum.recovery)], ['Kharche', zxRs(sum.expenses)]].map(([l, v]) => <div key={l} className="zm-line"><span>{l}</span><b>{v}</b></div>)}
                     {zxFeat('profit') && <div className="zm-line is-total"><span>Aaj ka munafa</span><b className={sum.netProfit < 0 ? 'is-red' : 'is-green'}>{zxRs(sum.netProfit)}</b></div>}
                     {unverified.length > 0 && <div className="zm-alert is-amber is-inline"><i className="fa-solid fa-wallet"></i><div><b>Cash abhi verify nahi hua</b><span>{unverified.map(r => `${r.rider.name} (${zxRs(r.cashInHand)})`).join(', ')} — baad mein Cash Sheet se verify ho sakta hai.</span></div></div>}
                     <div className="zm-alert is-teal is-inline"><i className="fa-solid fa-route"></i><div><b>Kal ({zmDateLabel(next)}) ki route sheet</b><span>{nextDue} customers ke saath khud ban jayegi. Aaj ki entries history mein mehfooz.</span></div></div>
@@ -9051,6 +9272,20 @@
               </div>
             );
           })()}
+
+
+          {zxLangOpen && (
+            <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setZxLangOpen(false); }}>
+              <div className="zm-modal" data-no-i18n>
+                <div className="zm-modal-head"><i className="fa-solid fa-language"></i><div><h3>Zabaan / Language / زبان</h3><p>Har device apni zabaan rakh sakta hai</p></div></div>
+                <div className="zm-modal-body">
+                  {[['ru', 'Roman Urdu + English', 'Din Band Karein · Udhaar · Khata'], ['en', 'English', 'Close the Day · Credit · Account'], ['ur', 'اردو', 'دن بند کریں · ادھار · کھاتہ']].map(([code, label, sample]) => (
+                    <button type="button" key={code} className={`zm-lang ${zxLang === code ? 'is-on' : ''}`} onClick={() => zxChooseLang(code)}><b>{label}</b><small>{sample}</small>{zxLang === code && <i className="fa-solid fa-circle-check"></i>}</button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
 
           {zxFeaturesOpen && (
             <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setZxFeaturesOpen(false); }}>
@@ -9543,25 +9778,66 @@
                 <table><tr><th>Kul baqi</th><th>Khali bottles</th><th>Guarantee</th><th>Is mahine bottles</th></tr><tr><td class="tot">${zxRs(Math.max(0, Number(c.creditBalance) || 0))}</td><td>${Number(c.emptyGallons) || 0}</td><td>${zxRs(c.securityDeposit)}</td><td>${month.bottles}</td></tr></table>
                 <h2>Lain-dain</h2><table><tr><th>Tareekh</th><th>Tafseel</th><th class="r">Raqam</th></tr>${rowsHtml}</table>`);
             };
+            const st = zxStatement(c, khataMonth);
+            const canEdit = hasPermission('edit-records') || !isStaffSession;
+            const exportStatement = () => zxExportCsv(`Khata-${c.name}-${khataMonth}`, [['Tareekh','Tafseel','Bill','Jama','Baqi'], ['', 'Pichla baqi', '', '', st.opening], ...st.rows.map(r => [r.date, `${r.title} — ${r.sub}`, r.bill || '', r.paid || '', r.balance]), ['', 'Total', st.bill, st.paid, st.closing]]);
+            const printStatement2 = () => {
+              const rowsHtml = st.rows.map(r => `<tr><td>${zxEscape(r.date || '')}</td><td>${zxEscape(r.title)}<div class="muted">${zxEscape(r.sub)}</div></td><td class="r">${r.bill ? zxRs(r.bill) : ''}</td><td class="r">${r.paid ? zxRs(r.paid) : ''}</td><td class="r"><b>${zxRs(r.balance)}</b></td></tr>`).join('');
+              zxPrintHtml(`Khata ${c.name}`, `<div class="head"><div><h1>${zxEscape(zxPlantName())}</h1><div class="muted">Customer Khata ${khataMonth === 'all' ? '' : '· ' + zxEscape(zxMonthLabel(khataMonth))}</div></div><div><b>${zxEscape(c.name)}</b><br><span class="muted">${zxEscape(c.phone || '')} · ${zxEscape(c.area || '')}</span></div></div>
+                <table><tr><th>Pichla baqi</th><th>Kul bill</th><th>Kul jama</th><th>Ab baqi</th><th>Khali bottles</th></tr><tr><td>${zxRs(st.opening)}</td><td>${zxRs(st.bill)}</td><td>${zxRs(st.paid)}</td><td class="tot">${zxRs(st.closing)}</td><td>${Number(c.emptyGallons) || 0}</td></tr></table>
+                <h2>Statement</h2><table><tr><th>Tareekh</th><th>Tafseel</th><th class="r">Bill</th><th class="r">Jama</th><th class="r">Baqi</th></tr><tr><td></td><td>Pichla baqi</td><td></td><td></td><td class="r"><b>${zxRs(st.opening)}</b></td></tr>${rowsHtml}</table>`);
+            };
+            const due = Number(c.creditBalance) || 0;
             return (
               <div className="fixed inset-0 z-[170] bg-slate-950/50 backdrop-blur-sm flex justify-end" onMouseDown={e => { if (e.target === e.currentTarget) setKhataCustomerId(''); }}>
-                <div className="zx-khata bg-[#f2f6fa] w-full max-w-[560px] h-full overflow-y-auto shadow-2xl animate-fadeIn">
-                  <div className="zx-hero-main" style={{ borderRadius:0, padding:'22px 24px' }}>
-                    <div className="relative z-10 flex items-start gap-4">
-                      <div className="w-14 h-14 rounded-2xl bg-white/20 border border-white/30 grid place-items-center text-xl font-black uppercase">{String(c.name || '?').slice(0, 2)}</div>
-                      <div className="flex-1 min-w-0"><p className="text-xs text-white/80 font-bold">Customer Khata · {c.id}</p><h2 className="text-2xl font-black truncate">{c.name}</h2><p className="text-sm text-white/85 font-semibold truncate"><i className="fa-solid fa-location-dot mr-1"></i>{c.address || '-'} · {c.area || 'Route nahi'}</p></div>
-                      <button type="button" onClick={() => setKhataCustomerId('')} className="w-10 h-10 rounded-xl bg-white/15 hover:bg-white/25"><i className="fa-solid fa-xmark"></i></button>
-                    </div>
-                    <div className="relative z-10 flex flex-wrap gap-2 mt-4">
-                      {c.phone && <a href={`tel:${c.phone}`} className="zx-pill"><i className="fa-solid fa-phone"></i>{c.phone}</a>}
-                      <button type="button" className="zx-pill hover:bg-white/25" onClick={() => zxSendWhatsApp(c.phone, zxBillMessage(c, ym, month))}><i className="fa-brands fa-whatsapp"></i>Hisaab WhatsApp</button>
-                      <button type="button" className="zx-pill hover:bg-white/25" onClick={printStatement}><i className="fa-solid fa-print"></i>Print</button>
-                    </div>
+                <div className="zk animate-fadeIn">
+                  <div className="zk-head">
+                    <span className="zk-av">{String(c.name || '?').slice(0, 2)}</span>
+                    <div className="zk-who"><b>{c.name}</b><small>{[c.phone, c.area, c.address].filter(Boolean).join(' · ') || c.id}</small></div>
+                    <button type="button" className="zk-x" onClick={() => setKhataCustomerId('')} aria-label="Band"><i className="fa-solid fa-xmark"></i></button>
                   </div>
-                  <div className="p-5 space-y-4">
-                    <div className="grid grid-cols-2 gap-3">
-                      {[[Number(c.creditBalance) < 0 ? 'Advance Jama' : 'Kul Udhaar Baqi', zxRs(Math.abs(Number(c.creditBalance) || 0)), 'fa-file-invoice-dollar', Number(c.creditBalance) < 0 ? 'green' : 'amber'], ['Khali Bottles', String(Number(c.emptyGallons) || 0), 'fa-recycle', 'cyan'], ['Is mahine Bottles', `${month.bottles}`, 'fa-bottle-water', 'blue'], ['Is mahine Bill', zxRs(month.bill), 'fa-file-invoice', 'green']].map(k => <div key={k[0]} className={`zx-kpi zx-tone-${k[3]}`} style={{ padding:'12px 14px' }}><div className="zx-kpi-top"><span className="zx-kpi-label">{k[0]}</span><span className="zx-kpi-icon" style={{ width:30, height:30 }}><i className={`fa-solid ${k[2]}`}></i></span></div><div className="zx-kpi-value" style={{ fontSize:21, marginTop:6 }}>{k[1]}</div></div>)}
+                  <div className="zk-sum">
+                    <div className={due > 0 ? 'is-due' : due < 0 ? 'is-adv' : ''}><small>{due < 0 ? 'Advance' : 'Baqi'}</small><b>{zxRs(Math.abs(due))}</b></div>
+                    <div><small>Khali</small><b>{Number(c.emptyGallons) || 0}</b></div>
+                    <div><small>Guarantee</small><b>{zxRs(c.securityDeposit || 0)}</b></div>
+                    {zxFeat('package') ? <div><small>Package</small><b>{Number(c.pkgBottles) || 0}</b></div> : <div><small>Is mahine</small><b>{zxCustomerMonth(c.id, getLocalISODate().slice(0, 7)).bottles} btl</b></div>}
+                  </div>
+                  <div className="zk-actions">
+                    <button type="button" className="is-main" onClick={() => setKhataPay(p => ({ ...p, open:!p.open, amount:p.amount || (due > 0 ? String(due) : '') }))}><i className="fa-solid fa-hand-holding-dollar"></i>Payment lo</button>
+                    {hasPermission('edit-records') && <button type="button" onClick={() => { setKhataCustomerId(''); startEditCustomer(c); }}><i className="fa-solid fa-pen"></i>Edit</button>}
+                    {c.phone && <button type="button" className="is-wa" onClick={() => zxSendWhatsApp(c.phone, due > 0 ? zxUdhaarMessage(c) : zxBillMessage(c, getLocalISODate().slice(0, 7), zxCustomerMonth(c.id, getLocalISODate().slice(0, 7))))}><i className="fa-brands fa-whatsapp"></i>WhatsApp</button>}
+                    {c.phone && <a href={`tel:${c.phone}`}><i className="fa-solid fa-phone"></i>Call</a>}
+                    {hasPermission('print') && <button type="button" onClick={printStatement2}><i className="fa-solid fa-print"></i>Print</button>}
+                    {zxFeat('export') && <button type="button" onClick={exportStatement}><i className="fa-solid fa-file-excel"></i>Excel</button>}
+                    {canOpenTab('dispatch') && <button type="button" onClick={() => { setOrderCustId(c.id); setManualPhone(c.phone || ''); setManualName(c.name || ''); setManualAddress(c.address || ''); setSalesDeskMode('dispatch'); setKhataCustomerId(''); openPermittedTab('dispatch'); }}><i className="fa-solid fa-truck-fast"></i>Order</button>}
+                  </div>
+                  {khataPay.open && <div className="zk-pay">
+                    <div className="zk-pay-row"><input type="number" inputMode="numeric" min="1" autoFocus value={khataPay.amount} onChange={e => setKhataPay(p => ({ ...p, amount:e.target.value }))} placeholder="Raqam" /><div className="zk-seg">{[['Cash', 'Cash'], ['Online', 'Online'], ['Rider Cash', 'Rider']].map(([k, l]) => <button type="button" key={k} className={khataPay.mode === k ? 'is-on' : ''} onClick={() => setKhataPay(p => ({ ...p, mode:k }))}>{l}</button>)}</div></div>
+                    {khataPay.mode === 'Rider Cash' && <select value={khataPay.riderId} onChange={e => setKhataPay(p => ({ ...p, riderId:e.target.value }))}><option value="">Kis rider ne liye?</option>{activeRiders.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select>}
+                    <input value={khataPay.note} onChange={e => setKhataPay(p => ({ ...p, note:e.target.value }))} placeholder="Note (ikhtiyari)" />
+                    <div className="zk-pay-foot"><span>Ab baqi {zxRs(due)} → <b>{zxRs(due - (Number(khataPay.amount) || 0))}</b></span><button type="button" onClick={() => zxQuickPayment(c)}>Jama karein</button></div>
+                  </div>}
+                  <div className="zk-tabs">
+                    <button type="button" className={khataTab === 'statement' ? 'is-on' : ''} onClick={() => setKhataTab('statement')}>Statement</button>
+                    <button type="button" className={khataTab === 'settings' ? 'is-on' : ''} onClick={() => setKhataTab('settings')}>Settings</button>
+                    {khataTab === 'statement' && <select value={khataMonth} onChange={e => setKhataMonth(e.target.value)}><option value="all">Sara record</option>{st.months.map(m => <option key={m} value={m}>{zxMonthLabel(m)}</option>)}</select>}
+                  </div>
+                  {khataTab === 'statement' && <div className="zk-body">
+                    <div className="zk-totals"><span>Pichla <b>{zxRs(st.opening)}</b></span><span>+ Bill <b>{zxRs(st.bill)}</b></span><span>− Jama <b className="is-green">{zxRs(st.paid)}</b></span><span>= Baqi <b className={st.closing > 0 ? 'is-red' : 'is-green'}>{zxRs(st.closing)}</b></span></div>
+                    <div className="zk-st">
+                      <div className="zk-st-row is-head"><span>Tareekh / Tafseel</span><span>Bill</span><span>Jama</span><span>Baqi</span></div>
+                      <div className="zk-st-row is-open"><span>Pichla baqi</span><span></span><span></span><span>{zmNum(st.opening)}</span></div>
+                      {st.rows.slice().reverse().map(r => <div key={r.key} className={`zk-st-row is-${r.kind}`}>
+                        <span><b>{r.title}</b><small>{zmDateLabel(r.date)} · {r.sub}</small></span>
+                        <span>{r.bill ? zmNum(r.bill) : ''}</span>
+                        <span className="is-green">{r.paid ? zmNum(r.paid) : ''}</span>
+                        <span className={r.balance > 0 ? 'is-red' : ''}>{zmNum(r.balance)}</span>
+                      </div>)}
+                      {!st.rows.length && <div className="zx-empty" style={{ padding:'26px 10px' }}><i className="fa-solid fa-clock-rotate-left"></i>Is waqt mein koi lain-dain nahi</div>}
                     </div>
+                    <p className="zk-hint">Naya upar. "Bill" = pani ki raqam, "Jama" = jo paise mile (cash/online), "Baqi" = us waqt tak kitna dena tha.</p>
+                  </div>}
+                  {khataTab === 'settings' && <div className="zk-body zk-settings">
                     <div className="zx-card">
                       <div className="flex items-center justify-between gap-3"><div><h3 className="zx-card-title"><i className="fa-solid fa-shield-heart text-violet-500 mr-2"></i>Guarantee / Security</h3><p className="zx-card-sub">Bottles ki zamanat jo customer ne jama karwayi</p></div><strong className="text-lg text-violet-700">{zxRs(c.securityDeposit)}</strong></div>
                       {hasPermission('edit-records') && <div className="flex gap-2 mt-3"><input type="number" min="0" value={guaranteeDraft} onChange={e => setGuaranteeDraft(e.target.value)} className="flex-1 border rounded-lg px-3 py-2 text-sm" placeholder="Raqam" /><button type="button" onClick={() => zxSaveGuarantee(c)} className="bg-violet-600 text-white px-4 rounded-lg text-xs font-black">Save</button></div>}
@@ -9586,19 +9862,8 @@
                       <div className="space-y-2 mt-3">{products.filter(p => (p.status || (p.active === false ? 'Inactive' : 'Active')) === 'Active').map(p => <div key={p.id} className="flex items-center gap-2"><span className="flex-1 text-sm font-bold text-slate-700">{p.name}<small className="block text-[10px] text-slate-400">Aam: {zxRs(p.retail)}</small></span><input type="number" inputMode="numeric" min="0" value={zxRateDraft[`${c.id}:${p.id}`] ?? (c.rates?.[p.id] || '')} onChange={e => setZxRateDraft(d => ({ ...d, [`${c.id}:${p.id}`]:e.target.value }))} className="w-28 border rounded-lg px-3 py-2 text-sm text-right" placeholder={String(p.retail)} /></div>)}</div>
                       <button type="button" onClick={() => { const rates = { ...(c.rates || {}) }; Object.entries(zxRateDraft).forEach(([k, v]) => { const [cid, pid] = k.split(':'); if (cid !== c.id) return; const n = Number(v); if (Number.isFinite(n) && n > 0) rates[pid] = n; else delete rates[pid]; }); zxSaveCustomerPatch(c, { rates }, `${c.name} ka rate save.`); setZxRateDraft({}); }} className="w-full mt-3 bg-amber-500 text-white py-2.5 rounded-lg text-xs font-black">Rate Save</button>
                     </div>}
-                    <div className="grid grid-cols-3 gap-2">
-                      {canOpenTab('dispatch') && <button type="button" onClick={() => { setOrderCustId(c.id); setManualPhone(c.phone || ''); setManualName(c.name || ''); setManualAddress(c.address || ''); setSalesDeskMode('dispatch'); setKhataCustomerId(''); openPermittedTab('dispatch'); }} className="zx-hero-action justify-center flex-col text-center"><i className="fa-solid fa-truck-fast"></i><span>Nayi Order</span></button>}
-                      {canOpenTab('ledger') && <button type="button" onClick={() => { setKhataCustomerId(''); handleGlobalSearchOpen({ type:'Customer Ledger', title:c.name, tab:'ledger', id:c.id, mode:'customer-ledger' }); }} className="zx-hero-action justify-center flex-col text-center"><i className="fa-solid fa-hand-holding-dollar"></i><span>Payment Lo</span></button>}
-                      {canOpenTab('gallon-ledger') && <button type="button" onClick={() => { setKhataCustomerId(''); handleGlobalSearchOpen({ type:'Empty Jar', title:c.name, tab:'gallon-ledger', id:c.id, mode:'empty-jar' }); }} className="zx-hero-action justify-center flex-col text-center"><i className="fa-solid fa-recycle"></i><span>Bottles</span></button>}
-                    </div>
-                    <div className="zx-card">
-                      <div className="zx-card-head"><div><h3 className="zx-card-title">Lain-dain ki Tareekh</h3><p className="zx-card-sub">Orders, payments aur bottles — naye se purane</p></div></div>
-                      <div className="zx-list">
-                        {timeline.map(t => <div key={t.key} className="zx-row"><span className={`zx-row-avatar ${t.tone}`}><i className={`fa-solid ${t.icon}`}></i></span><div className="zx-row-main"><strong>{t.title}</strong><span>{t.date} · {t.sub}</span></div><div className="zx-row-end">{t.amount === null ? '' : <span className={t.amount < 0 ? 'text-emerald-600' : ''}>{t.amount < 0 ? '−' : ''}{zxRs(Math.abs(t.amount))}</span>}{t.status && <small><span className={`zx-status ${t.status === 'Delivered' ? 'zx-status-done' : t.status === 'Cancelled' ? 'zx-status-off' : 'zx-status-wait'}`}>{t.status}</span></small>}</div></div>)}
-                        {!timeline.length && <div className="zx-empty"><i className="fa-solid fa-clock-rotate-left"></i>Abhi koi lain-dain nahi</div>}
-                      </div>
-                    </div>
-                  </div>
+                    {canOpenTab('gallon-ledger') && <button type="button" className="zm-btn is-soft" onClick={() => { setKhataCustomerId(''); handleGlobalSearchOpen({ type:'Empty Jar', title:c.name, tab:'gallon-ledger', id:c.id, mode:'empty-jar' }); }}><i className="fa-solid fa-recycle mr-2"></i>Khali bottles ka hisaab</button>}
+                  </div>}
                 </div>
               </div>
             );
@@ -9638,7 +9903,7 @@
               <div className="zx-user">
                 <div className="zx-avatar">{String(currentUser?.user || 'ZW').slice(0, 2)}</div>
                 <div className="zx-user-text"><strong>{currentUser?.user}</strong>{currentUser?.master ? <span className="is-master"><i className="fa-solid fa-crown mr-1"></i>Master Admin</span> : <span>{currentUser?.role}</span>}</div>
-                {!isStaffSession && <button type="button" className="zx-logout" title="Features On/Off" onClick={() => setZxFeaturesOpen(true)}><i className="fa-solid fa-toggle-on"></i></button>}<button type="button" className="zx-logout" title="Lock (PIN se khulega)" onClick={handleLock}><i className="fa-solid fa-lock"></i></button><button type="button" className="zx-logout" title="Sign out (is device se)" onClick={() => triggerConfirmModal('Sign out', 'Is PC se sign out? Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut())}><i className="fa-solid fa-right-from-bracket"></i></button>
+                <button type="button" className="zx-logout" title="Zabaan / Language" onClick={() => setZxLangOpen(true)}><i className="fa-solid fa-language"></i></button>{!isStaffSession && <button type="button" className="zx-logout" title="Features On/Off" onClick={() => setZxFeaturesOpen(true)}><i className="fa-solid fa-toggle-on"></i></button>}<button type="button" className="zx-logout" title="Lock (PIN se khulega)" onClick={handleLock}><i className="fa-solid fa-lock"></i></button><button type="button" className="zx-logout" title="Sign out (is device se)" onClick={() => triggerConfirmModal('Sign out', 'Is PC se sign out? Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut())}><i className="fa-solid fa-right-from-bracket"></i></button>
               </div>
             </div>
           </aside>
@@ -9694,6 +9959,7 @@
                     </div>
                     <div className={`zx-sync-card ${syncTone}`}><i className="fa-solid fa-cloud"></i><div><strong>{cloudStatus}</strong><span>{cloudLastSync ? `Aakhri sync: ${new Date(cloudLastSync).toLocaleString()}` : 'Abhi sync nahi hua'}{pending ? ` · ${pending} entries baqi` : ''}</span></div>{isCloudOnline && <button type="button" onClick={() => connectFirebaseAndSync(true)}>Abhi Sync</button>}</div>
                     {isCloudOnline && <div className="zm-usage"><div><span>Aaj is device ka istemaal</span><b>{usage.r.toLocaleString()} parhna · {usage.w.toLocaleString()} likhna</b></div><i><em style={{ width:`${Math.min(100, usage.r / 500)}%` }}></em></i><small>Muft hadd (poore plant ki): 50,000 parhna + 20,000 likhna roz. Sync sirf naye badlaav laati hai.</small>{!isStaffSession && <button type="button" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Poora Sync', 'Sara data cloud se dobara milaya jayega (zyada reads lagte hain). Sirf tab karein jab koi entry na dikhe.', 'info', () => handleManualCloudSync()); }}>Poora Sync</button>}</div>}
+                    <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxLangOpen(true); }}><i className="fa-solid fa-language"></i><span><b>Zabaan / Language</b><small>English · Roman Urdu · اردو</small></span><i className="fa-solid fa-chevron-right"></i></button>
                     {!isStaffSession && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxFeaturesOpen(true); }}><i className="fa-solid fa-toggle-on"></i><span><b>Features On / Off</b><small>Schedule, rate, package, munafa, alerts…</small></span><i className="fa-solid fa-chevron-right"></i></button>}
                     {!mobileEditScreens ? <>
                       <div className="zx-sheet-head"><b>Meri Screens</b><button type="button" onClick={() => setMobileEditScreens(true)}><i className="fa-solid fa-sliders mr-1"></i>Chunein</button></div>
@@ -9840,15 +10106,15 @@
                     </div>
                   )}
                 </div>
-                <label className="flex items-center gap-2 px-3 py-2 rounded-lg border bg-white text-[10px] font-black text-slate-600"><input type="checkbox" checked={compactTables} onChange={e=>setCompactTables(e.target.checked)} /> Compact Tables</label>
+                <label className="flex items-center gap-2 px-3 py-2 rounded-lg border bg-white text-[10px] font-black text-slate-600"><input type="checkbox" checked={compactTables} onChange={e=>setCompactTables(e.target.checked)} /> Chhoti Tables</label>
                 {currentUser?.role === 'Admin' && (
                   <button onClick={handleRevertDayClose} className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-bold px-4 py-2 rounded-lg transition text-xs flex items-center gap-1.5 shadow-sm">
-                    <i className="fa-solid fa-rotate-left"></i> Revert Previous Day
+                    <i className="fa-solid fa-rotate-left"></i> Pichla Din Wapas
                   </button>
                 )}
                 {!isStaffSession && (
                   <button onClick={handleTriggerDayClose} className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold px-4 py-2 rounded-lg transition text-xs flex items-center gap-1.5 shadow-sm">
-                    <i className="fa-solid fa-check"></i> Close Active Day
+                    <i className="fa-solid fa-check"></i> Din Band Karein
                   </button>
                 )}
               </div>
@@ -10896,30 +11162,28 @@
 
                     <div className="zx-cust-grid mt-4">
                       {list.map((c, index) => (
-                        <div key={c.id} className={`zx-cust-card ${c.activeStatus === false ? 'is-inactive' : ''}`}>
-                          <div className="flex items-start gap-3">
-                            <span className={`zx-row-avatar ${tints[index % tints.length]}`} style={{ width:44, height:44, borderRadius:14 }}>{String(c.name || '?').slice(0, 2)}</span>
-                            <div className="flex-1 min-w-0">
-                              <button type="button" onClick={() => zxOpenKhata(c)} className="block text-left font-black text-slate-800 text-[15px] truncate w-full hover:underline">{c.name}</button>
-                              <p className="text-[11px] text-slate-500 font-semibold truncate">{c.phone || 'Number nahi'} · {c.id}</p>
-                              <p className="text-[11px] text-slate-400 font-semibold truncate"><i className="fa-solid fa-location-dot mr-1"></i>{c.address || '-'}</p>
-                            </div>
-                            <span className="zx-area-chip">{c.area || 'No route'}</span>
+                        <div key={c.id} className={`zx-cust-card zc ${c.activeStatus === false ? 'is-inactive' : ''}`}>
+                          <div className="zc-top">
+                            <span className={`zc-av ${tints[index % tints.length]}`}>{String(c.name || '?').slice(0, 2)}</span>
+                            <div className="zc-who"><button type="button" onClick={() => zxOpenKhata(c)} title="Khata kholein">{c.name}</button><small>{[c.phone || 'Number nahi', c.area || 'Route nahi'].join(' · ')}</small>{c.address && <small className="is-addr">{c.address}</small>}</div>
+                            <div className={`zc-due ${Number(c.creditBalance) > 0 ? 'is-due' : Number(c.creditBalance) < 0 ? 'is-adv' : ''}`}><small>{Number(c.creditBalance) < 0 ? 'Advance' : 'Udhaar'}</small><b>{zxRs(Math.abs(Number(c.creditBalance) || 0))}</b></div>
                           </div>
-                          <div className="grid grid-cols-3 gap-2 mt-3">
-                            <div className={`zx-mini ${Number(c.creditBalance) > 0 ? 'is-due' : ''}`}><small>Udhaar</small><b>Rs {Number(c.creditBalance || 0).toLocaleString()}</b></div>
-                            <div className={`zx-mini ${Number(c.emptyGallons) > 0 ? 'is-jar' : ''}`}><small>Khali</small><b>{Number(c.emptyGallons) || 0}</b></div>
-                            <div className={`zx-mini ${Number(c.securityDeposit) > 0 ? 'is-sec' : ''}`}><small>Guarantee</small><b>Rs {Number(c.securityDeposit || 0).toLocaleString()}</b></div>
+                          <div className="zc-tags">
+                            <span className={Number(c.emptyGallons) > 0 ? 'is-jar' : ''}><i className="fa-solid fa-recycle"></i>{Number(c.emptyGallons) || 0} khali</span>
+                            <span className={Number(c.securityDeposit) > 0 ? 'is-sec' : ''}><i className="fa-solid fa-shield-heart"></i>{zxRs(c.securityDeposit || 0)}</span>
+                            {zxFeat('package') && Number(c.pkgBottles) > 0 && <span className="is-pkg"><i className="fa-solid fa-box-open"></i>{c.pkgBottles} pkg</span>}
+                            {zxFeat('schedule') && c.schedule?.type && c.schedule.type !== 'daily' && <span><i className="fa-solid fa-calendar-week"></i>{zxScheduleText(c)}</span>}
+                            <span className="zc-id">{c.id}</span>
                           </div>
-                          <div className="zx-cust-actions">
-                            <button type="button" onClick={() => zxOpenKhata(c)} className="is-primary"><i className="fa-solid fa-address-card"></i>Khata</button>
-                            <button type="button" onClick={() => { setOrderCustId(c.id); setManualPhone(c.phone||''); setManualName(c.name||''); setManualAddress(c.address||''); openPermittedTab('dispatch'); }}><i className="fa-solid fa-truck-fast"></i>Order</button>
-                            <button type="button" onClick={() => { setPayCustId(c.id); openPermittedTab('ledger'); }}><i className="fa-solid fa-hand-holding-dollar"></i>Payment</button>
-                            {c.phone && <button type="button" title="WhatsApp" onClick={() => zxSendWhatsApp(c.phone, `Assalam o Alaikum ${c.name}, ${zxPlantName()} se.`)} className="is-icon text-emerald-600"><i className="fa-brands fa-whatsapp"></i></button>}
+                          <div className="zc-act">
+                            <button type="button" onClick={() => zxOpenKhata(c)} className="is-primary"><i className="fa-solid fa-book"></i>Khata</button>
+                            <button type="button" onClick={() => { zxOpenKhata(c); setKhataPay({ open:true, amount:Number(c.creditBalance) > 0 ? String(c.creditBalance) : '', mode:'Cash', riderId:'', note:'' }); }}><i className="fa-solid fa-hand-holding-dollar"></i>Payment</button>
+                            {hasPermission('edit-records') && <button type="button" onClick={() => startEditCustomer(c)}><i className="fa-solid fa-pen"></i>Edit</button>}
+                            <span className="zc-flex"></span>
+                            {c.phone && <button type="button" title="WhatsApp" onClick={() => zxSendWhatsApp(c.phone, Number(c.creditBalance) > 0 ? zxUdhaarMessage(c) : `Assalam o Alaikum ${c.name}, ${zxPlantName()} se.`)} className="is-icon is-wa"><i className="fa-brands fa-whatsapp"></i></button>}
                             {c.phone && <a href={`tel:${c.phone}`} title="Call" className="is-icon"><i className="fa-solid fa-phone"></i></a>}
-                            {hasPermission('edit-records') && <button type="button" title="Edit" onClick={() => startEditCustomer(c)} className="is-icon"><i className="fa-solid fa-pen"></i></button>}
-                            {hasPermission('print') && <button type="button" title="Ledger print" onClick={() => handlePrintCustomerLedgerQuick(c)} className="is-icon"><i className="fa-solid fa-print"></i></button>}
-                            {hasPermission('delete-records') && <button type="button" title="Delete" onClick={() => handlePermanentDeleteCustomer(c)} className="is-icon text-rose-500"><i className="fa-solid fa-trash"></i></button>}
+                            <button type="button" title="Nayi order" onClick={() => { setOrderCustId(c.id); setManualPhone(c.phone||''); setManualName(c.name||''); setManualAddress(c.address||''); openPermittedTab('dispatch'); }} className="is-icon"><i className="fa-solid fa-truck-fast"></i></button>
+                            {hasPermission('delete-records') && <button type="button" title="Delete" onClick={() => handlePermanentDeleteCustomer(c)} className="is-icon is-del"><i className="fa-solid fa-trash"></i></button>}
                           </div>
                         </div>
                       ))}
@@ -11739,6 +12003,10 @@
 
               {/* TAB 11: AUDIT REPORTS */}
               {activeTab === 'reports' && hasPermission('reports') && (
+                <div className="zr2-switch"><button type="button" className={zrView === 'smart' ? 'is-on' : ''} onClick={() => setZrView('smart')}><i className="fa-solid fa-wand-magic-sparkles mr-1"></i>Smart Report</button><button type="button" className={zrView === 'detail' ? 'is-on' : ''} onClick={() => setZrView('detail')}><i className="fa-solid fa-table mr-1"></i>Tafseeli Statement</button></div>
+              )}
+              {activeTab === 'reports' && hasPermission('reports') && zrView === 'smart' && renderSmartReports()}
+              {activeTab === 'reports' && hasPermission('reports') && zrView === 'detail' && (
                 <div className="space-y-6 animate-fadeIn font-semibold text-slate-700">
                   <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-sm">
                     <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b pb-4 mb-6">
