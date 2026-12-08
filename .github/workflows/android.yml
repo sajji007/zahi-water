@@ -38,11 +38,18 @@ jobs:
           echo "name=$(node -p "require('./package.json').version")" >> $GITHUB_OUTPUT
           echo "code=$GITHUB_RUN_NUMBER" >> $GITHUB_OUTPUT
 
-      - name: Keep the same debug key between builds (so updates install over the old app)
+      - name: Keep the same app key between builds (so updates install over the old app)
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: zahi-debug-keystore-v1
+          path: android/zahi-ci.keystore
+          key: zahi-app-keystore-v2
+
+      - name: Make the app key once (only if the cache did not have it)
+        run: |
+          if [ ! -f android/zahi-ci.keystore ]; then
+            keytool -genkeypair -keystore android/zahi-ci.keystore -storepass zahiapp2026 -keypass zahiapp2026 -alias zahiapp -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Zahi Apps, O=Zahi Apps, C=PK"
+          fi
+          echo "ZAHI_CI_KEYSTORE=$GITHUB_WORKSPACE/android/zahi-ci.keystore" >> $GITHUB_ENV
 
       - name: Prepare signing key
         env:

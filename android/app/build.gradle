@@ -20,6 +20,15 @@ android {
         }
     }
     signingConfigs {
+        // Same key on every GitHub build, so a new APK installs over the old one (data stays).
+        ciDebug {
+            if (System.getenv("ZAHI_CI_KEYSTORE") && file(System.getenv("ZAHI_CI_KEYSTORE")).exists()) {
+                storeFile file(System.getenv("ZAHI_CI_KEYSTORE"))
+                storePassword "zahiapp2026"
+                keyAlias "zahiapp"
+                keyPassword "zahiapp2026"
+            }
+        }
         release {
             if (System.getenv("ZAHI_KEYSTORE_FILE")) {
                 storeFile file(System.getenv("ZAHI_KEYSTORE_FILE"))
@@ -30,6 +39,9 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (System.getenv("ZAHI_CI_KEYSTORE") && file(System.getenv("ZAHI_CI_KEYSTORE")).exists()) { signingConfig signingConfigs.ciDebug }
+        }
         release {
             if (System.getenv("ZAHI_KEYSTORE_FILE")) { signingConfig signingConfigs.release }
             minifyEnabled false
