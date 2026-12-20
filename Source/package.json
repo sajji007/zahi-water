@@ -1,0 +1,45 @@
+{
+  "name": "mu-water-management",
+  "version": "445.0.0",
+  "description": "M&U Water Management app for Windows and Android",
+  "main": "main.cjs",
+  "author": "M&U Software Solutions",
+  "license": "UNLICENSED",
+  "scripts": {
+    "desktop": "electron .",
+    "sync:version": "node scripts/sync-version.cjs",
+    "prebuild:windows": "npm run sync:version",
+    "build:windows": "electron-builder --win portable",
+    "android:add": "cap add android",
+    "android:sync": "cap sync android",
+    "preandroid:build": "npm run sync:version",
+    "android:build": "cd android && gradlew.bat assembleRelease"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.4.0",
+    "@capacitor/core": "8.4.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.4.0",
+    "electron": "42.4.1",
+    "electron-builder": "26.15.3"
+  },
+  "build": {
+    "appId": "pk.neer.watermanagement",
+    "productName": "M&U Water Management",
+    "asar": true,
+    "files": [
+      "main.cjs",
+      "app/**/*"
+    ],
+    "directories": {
+      "output": "dist-windows"
+    },
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "artifactName": "M&U Water Management V445.${ext}"
+    }
+  }
+}

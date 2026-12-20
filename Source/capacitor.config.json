@@ -1,0 +1,10 @@
+﻿{
+  "appId": "pk.neer.watermanagement",
+  "appName": "M&U Water Management",
+  "webDir": "app",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": ["*.googleapis.com", "*.gstatic.com", "*.firebaseapp.com", "unpkg.com", "cdn.tailwindcss.com", "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com"]
+  },
+  "android": { "allowMixedContent": false }
+}
