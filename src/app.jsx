@@ -62,7 +62,7 @@
       const view = new DataView(buffer);
       if (view.getUint32(0, true) !== 0x04034b50) throw new Error('Invalid backup ZIP signature.');
       const method = view.getUint16(8, true);
-      if (method !== 0) throw new Error('Unsupported compressed backup. Please use an M&U backup ZIP or JSON file.');
+      if (method !== 0) throw new Error('Unsupported compressed backup. Please use a Zahi Water backup ZIP or JSON file.');
       const dataSize = view.getUint32(18, true);
       const nameLength = view.getUint16(26, true);
       const extraLength = view.getUint16(28, true);
@@ -335,11 +335,11 @@
     const DEFAULT_STORE_ITEMS = [];
 
     const DEFAULT_COMPANY_SETTINGS = {
-      softwareName: 'Zahi Water Management',
+      softwareName: 'Zahi Water',
       tagline: 'Smart Water Plant Management Software',
-      poweredBy: 'Powered by Zahi Apps',
+      poweredBy: 'Zahi Tech',
       supportEmail: '',
-      softwareBrand: 'Zahi Apps',
+      softwareBrand: 'Zahi Tech',
       companyName: 'Neer Drinking Water',
       address: '',
       phone: '',
@@ -361,7 +361,7 @@
       footerText: 'Thank you for choosing Neer Drinking Water.',
       headerLine1: 'Neer Drinking Water',
       headerLine2: '',
-      footerLine1: 'Powered by Zahi Water Management',
+      footerLine1: 'Software: Zahi Water by Zahi Tech · 03018820444',
       footerLine2: 'T&C: Kindly verify all items and quantities before checkout.',
       footerLine3: 'Thank you for choosing NEER.',
       headerLine1FontSize: 14,
@@ -964,7 +964,7 @@
         catch (error) { return fallback; }
       };
       return {
-        app: read('neer_company_settings', DEFAULT_COMPANY_SETTINGS)?.softwareName || 'Zahi Water Management',
+        app: read('neer_company_settings', DEFAULT_COMPANY_SETTINGS)?.softwareName || 'Zahi Water',
         appVersion: APP_VERSION,
         backupType: 'pre-version-upgrade-full-json',
         backupDate: stamp,
@@ -1323,9 +1323,9 @@
         const saved = safeReadJSON('neer_company_settings', DEFAULT_COMPANY_SETTINGS) || {};
         const fixBrand = (value, fallback) => (!value || /M&U|M & U|mandu/i.test(String(value))) ? fallback : value;
         return { ...DEFAULT_COMPANY_SETTINGS, ...saved,
-          softwareName: 'Zahi Water Management',
-          softwareBrand: 'Zahi Apps',
-          poweredBy: fixBrand(saved.poweredBy, 'Powered by Zahi Apps'),
+          softwareName: 'Zahi Water',
+          softwareBrand: 'Zahi Tech',
+          poweredBy: (/Zahi Apps|Zahi Water/.test(String(saved.poweredBy || '')) ? 'Zahi Tech' : fixBrand(saved.poweredBy, 'Zahi Tech')),
           supportEmail: fixBrand(saved.supportEmail, ''),
           companyName: fixBrand(saved.companyName, 'Neer Drinking Water') };
       });
@@ -1535,6 +1535,18 @@
       const [zrRange, setZrRange] = useState({ key:'month', start:'', end:'' });
       const [zrView, setZrView] = useState('smart');
       const [zxLangOpen, setZxLangOpen] = useState(false);
+      const [impOpen, setImpOpen] = useState(false);
+      const [impList, setImpList] = useState([]);
+      const [impSearch, setImpSearch] = useState('');
+      const [impRoute, setImpRoute] = useState('');
+      const [impBusy, setImpBusy] = useState('');
+      const [impPaste, setImpPaste] = useState('');
+      const [bulkSel, setBulkSel] = useState([]);
+      const [bulkRoute, setBulkRoute] = useState('');
+      const [rxOpen, setRxOpen] = useState(false);
+      const [rxDraft, setRxDraft] = useState({ riderId:'', category:'Petrol', amount:'', note:'', photo:'' });
+      const [rxPhotoView, setRxPhotoView] = useState('');
+      const [zxTheme, setZxTheme] = useState(() => { try { return window.zahiStorage.getItem('zahi_theme') || 'light'; } catch (e) { return 'light'; } });
       const [zxLang, setZxLang] = useState(() => { try { return window.zahiStorage.getItem('zahi_lang') || 'ru'; } catch (e) { return 'ru'; } });
       const [khataMonth, setKhataMonth] = useState('all');
       const [khataPay, setKhataPay] = useState({ open:false, amount:'', mode:'Cash', riderId:'', note:'' });
@@ -3670,6 +3682,17 @@
         if (sc.type === 'weekdays') return (sc.days || []).map(d => ZX_WEEKDAYS[d]).join(', ') || 'Koi din nahi';
         return 'Roz';
       };
+      // Customer added from phone contacts and not given a route yet → kept off the route sheet.
+      const zxNeedsRoute = (c) => Boolean(c?.fromContacts) && !String(c?.area || '').trim();
+      // 0300-1234567 / +92 300 1234567 / 923001234567 → 03001234567
+      const zxCleanPhone = (raw) => {
+        let d = String(raw || '').replace(/[^\d+]/g, '');
+        if (d.startsWith('+')) d = d.slice(1);
+        if (d.startsWith('0092')) d = d.slice(4);
+        if (d.startsWith('92') && d.length === 12) d = '0' + d.slice(2);
+        if (d.length === 10 && d.startsWith('3')) d = '0' + d;
+        return d;
+      };
       // Price for this customer: own rate (if feature ON) else product price.
       const zxRateFor = (c, productId) => {
         const product = products.find(p => p.id === productId);
@@ -4231,7 +4254,7 @@
       };
 
       const sortedRouteCustomers = useMemo(() => {
-        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus)
+        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus && !zxNeedsRoute(c))
           .filter(c => zxShowAllDue || !zxFeat('schedule') || zxIsDue(c, checkinDate) || processedOrdersMap[c.id] || pendingOrdersMap[c.id]);
 
         return routeCusts.map(cust => {
@@ -4256,7 +4279,7 @@
       }, [sortedRouteCustomers, hideCompletedRoute]);
 
       const routeProgressStats = useMemo(() => {
-        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus)
+        const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus && !zxNeedsRoute(c))
           .filter(c => zxShowAllDue || !zxFeat('schedule') || zxIsDue(c, checkinDate) || processedOrdersMap[c.id]);
         const total = routeCusts.length;
         if (total === 0) return { total: 0, completed: 0, percent: 0, cash: 0, udhaar: 0 };
@@ -4367,7 +4390,7 @@
       }, 0);
 
       const businessCalculationEngine = useMemo(() => createBusinessCalculationEngine({
-        products, orders, archivedOrders, wholesaleOrders, distributorOrders, distributorPayments, payments, expenses, fixedExpenses,
+        products, orders, archivedOrders, wholesaleOrders, distributorOrders, distributorPayments, payments, expenses:expenses.filter(e => e?.approval !== 'pending' && e?.approval !== 'rejected'), fixedExpenses,
         customers, distributors, riders, staff, handovers, getUnitCost, getWholesaleOrderItems, getDistributorOrderItems
       }), [products, orders, archivedOrders, wholesaleOrders, distributorOrders, distributorPayments, payments, expenses, fixedExpenses, customers, distributors, riders, staff, handovers, dataRefreshTick]);
 
@@ -5289,7 +5312,7 @@
         if (!rows.length) return triggerToast('No products to export.', 'error');
         const headers = Object.keys(rows[0]);
         const csv = [headers.join(','), ...rows.map(row => headers.map(key => `"${String(row[key] ?? '').replace(/"/g,'""')}"`).join(','))].join('\r\n');
-        downloadProductFile(`MU-Product-Catalog-${getLocalISODate()}.csv`, `\uFEFF${csv}`, 'text/csv;charset=utf-8');
+        downloadProductFile(`ZahiWater-Product-Catalog-${getLocalISODate()}.csv`, `\uFEFF${csv}`, 'text/csv;charset=utf-8');
         recordActivity('CSV Export', 'Product Catalog', `${rows.length} product(s)`);
       };
 
@@ -5299,7 +5322,7 @@
         const headers = Object.keys(rows[0]);
         const esc = value => String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
         const html = `<html><head><meta charset="utf-8"></head><body><table border="1"><thead><tr>${headers.map(header=>`<th>${esc(header)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${headers.map(header=>`<td>${esc(row[header])}</td>`).join('')}</tr>`).join('')}</tbody></table></body></html>`;
-        downloadProductFile(`MU-Product-Catalog-${getLocalISODate()}.xls`, html, 'application/vnd.ms-excel;charset=utf-8');
+        downloadProductFile(`ZahiWater-Product-Catalog-${getLocalISODate()}.xls`, html, 'application/vnd.ms-excel;charset=utf-8');
         recordActivity('Excel Export', 'Product Catalog', `${rows.length} product(s)`);
       };
 
@@ -6113,7 +6136,7 @@
           () => {
             const resetBackupStamp = new Date().toISOString();
             zahiStorage.setItem('neer_pre_factory_reset_backup', JSON.stringify({
-              app:companySettings?.softwareName || 'Zahi Water Management',
+              app:companySettings?.softwareName || 'Zahi Water',
               appVersion:APP_VERSION,
               backupType:'Automatic Local Backup Before Factory Reset',
               backupDate:resetBackupStamp,
@@ -6151,7 +6174,7 @@
       };
 
       const buildBackupData = (backupType, backupStamp) => ({
-          app:companySettings?.softwareName || 'Zahi Water Management',
+          app:companySettings?.softwareName || 'Zahi Water',
           appVersion:APP_VERSION,
           backupType,
           customers, orders, payments, expenses, fixedExpenses, products, staff, riders, archivedOrders, handovers,
@@ -6273,7 +6296,7 @@
                   if (parsedData.purchases) setPurchases(cleanRecordArray(parsedData.purchases));
                   if (parsedData.supplierPayments) setSupplierPayments(cleanRecordArray(parsedData.supplierPayments));
                   if (parsedData.activityLogs) setActivityLogs(cleanRecordArray(parsedData.activityLogs));
-                  if (parsedData.companySettings) setCompanySettings(prev => { const merged = { ...DEFAULT_COMPANY_SETTINGS, ...parsedData.companySettings, softwareName:'Zahi Water Management', softwareBrand:'Zahi Apps' }; if (/M&U/i.test(String(merged.companyName || ''))) merged.companyName = prev?.companyName || 'Neer Drinking Water'; if (/M&U/i.test(String(merged.poweredBy || ''))) merged.poweredBy = 'Powered by Zahi Apps'; return merged; });
+                  if (parsedData.companySettings) setCompanySettings(prev => { const merged = { ...DEFAULT_COMPANY_SETTINGS, ...parsedData.companySettings, softwareName:'Zahi Water', softwareBrand:'Zahi Tech' }; if (/M&U/i.test(String(merged.companyName || ''))) merged.companyName = prev?.companyName || 'Neer Drinking Water'; if (/M&U/i.test(String(merged.poweredBy || ''))) merged.poweredBy = 'Zahi Tech'; return merged; });
                   if (parsedData.printSettings) setPrintSettings({ ...DEFAULT_PRINT_SETTINGS, ...parsedData.printSettings });
                   if (parsedData.categorySettings) setCategorySettings({ ...DEFAULT_CATEGORY_SETTINGS, ...parsedData.categorySettings });
                   if (parsedData.devices) setDevices(cleanRecordArray(parsedData.devices));
@@ -7668,7 +7691,7 @@
         const frame=document.createElement('iframe');
         frame.style.cssText='position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
         const logoHtml = printSettings?.showLogo !== false ? `<img src="${companySettings?.logo || 'vendor/neer-pos-logo.png'}" style="max-height:70px;max-width:160px;object-fit:contain;margin-bottom:8px"/>` : '';
-        frame.srcdoc=`<html><head><title>${title}</title><style>body{font-family:Arial;padding:25px;color:#111}h1{font-size:22px;margin:0}p{font-size:11px}table{width:100%;border-collapse:collapse;font-size:12px}th,td{border:1px solid #999;padding:7px;text-align:left}th{background:#20b2aa;color:#fff}.brand{display:flex;align-items:center;gap:12px;margin-bottom:10px}</style></head><body><div class="brand">${logoHtml}<div><h1>${companySettings?.softwareName || 'Zahi Water Management'}</h1><p>${companySettings?.phone || ''} ${companySettings?.email ? ` | ${companySettings.email}` : ''}</p></div></div><h2>${title}</h2><p>Generated: ${new Date().toLocaleString()} | User: ${currentUser.user}</p><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${tableRows}</tbody></table></body></html>`;
+        frame.srcdoc=`<html><head><title>${title}</title><style>body{font-family:Arial;padding:25px;color:#111}h1{font-size:22px;margin:0}p{font-size:11px}table{width:100%;border-collapse:collapse;font-size:12px}th,td{border:1px solid #999;padding:7px;text-align:left}th{background:#20b2aa;color:#fff}.brand{display:flex;align-items:center;gap:12px;margin-bottom:10px}</style></head><body><div class="brand">${logoHtml}<div><h1>${companySettings?.softwareName || 'Zahi Water'}</h1><p>${companySettings?.phone || ''} ${companySettings?.email ? ` | ${companySettings.email}` : ''}</p></div></div><h2>${title}</h2><p>Generated: ${new Date().toLocaleString()} | User: ${currentUser.user}</p><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${tableRows}</tbody></table></body></html>`;
         frame.onload=()=>{ try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch(error) { triggerToast('Print could not start. Please try again.', 'error'); } setTimeout(()=>frame.remove(),1500); };
         document.body.appendChild(frame);
       };
@@ -8029,7 +8052,7 @@
           receiptTemplate:printSettings?.template || printSettings?.receiptTemplate || 'Professional Thermal',
           headerLine1On:printSettings?.showHeaderLine1 !== false,
           headerLine2On:printSettings?.showHeaderLine2 !== false,
-          footerLine1On:printSettings?.showFooterLine1 !== false,
+          footerLine1On:companySettings?.showZahiBrand !== false,
           footerLine2On:printSettings?.showFooterLine2 !== false,
           footerLine3On:printSettings?.showFooterLine3 !== false,
           headerLine1Font:printSettings?.headerLine1FontSize || printSettings?.headerLine1Font || 14,
@@ -8470,6 +8493,162 @@
         triggerToast(`${c.name}: ${zxRs(amount)} jama. Ab baqi ${zxRs(newBalance)}.`, 'success');
       };
 
+
+      // ===================== V1.6 CONTACTS → CUSTOMERS =====================
+      const zxKnownPhones = () => new Set(customers.filter(c => c.deleted !== true).map(c => zxCleanPhone(c.phone)).filter(Boolean));
+      const zxBuildImportList = (rows) => {
+        const known = zxKnownPhones();
+        const seen = new Set();
+        const out = [];
+        rows.forEach(r => {
+          const name = String(r.name || '').trim();
+          const phones = (Array.isArray(r.phones) ? r.phones : [r.phone]).map(zxCleanPhone).filter(p => p.length >= 7);
+          if (!name && !phones.length) return;
+          const phone = phones.find(p => /^03\d{9}$/.test(p)) || phones[0] || '';
+          const key = phone || name.toLowerCase();
+          if (seen.has(key)) return;
+          seen.add(key);
+          out.push({ key, name:name || phone, phone, exists:Boolean(phone && known.has(phone)), checked:false });
+        });
+        return out.sort((a, b) => a.name.localeCompare(b.name));
+      };
+      const zxParseContactsText = (text) => {
+        const t = String(text || '');
+        if (/BEGIN:VCARD/i.test(t)) {
+          return t.split(/BEGIN:VCARD/i).slice(1).map(card => {
+            const fn = (card.match(/^FN[^:]*:(.*)$/mi) || [])[1] || ((card.match(/^N[^:]*:(.*)$/mi) || [])[1] || '').split(';').filter(Boolean).reverse().join(' ');
+            const phones = [...card.matchAll(/^TEL[^:]*:(.*)$/gmi)].map(x => x[1]);
+            return { name:String(fn || '').replace(/\\,/g, ',').trim(), phones };
+          });
+        }
+        const lines = t.split(/\r?\n/).filter(l => l.trim());
+        if (!lines.length) return [];
+        const head = lines[0].split(',').map(h => h.replace(/"/g, '').trim().toLowerCase());
+        const nameIdx = head.findIndex(h => h === 'name' || h === 'display name' || h === 'full name');
+        const firstIdx = head.findIndex(h => h === 'first name' || h === 'given name');
+        const lastIdx = head.findIndex(h => h === 'last name' || h === 'family name');
+        const phoneIdxs = head.map((h, i) => (/phone|mobile|number/.test(h) && !/type|label/.test(h)) ? i : -1).filter(i => i >= 0);
+        if (phoneIdxs.length && (nameIdx >= 0 || firstIdx >= 0)) {
+          const cells = (line) => { const res = []; let cur = '', q = false; for (const ch of line) { if (ch === '"') q = !q; else if (ch === ',' && !q) { res.push(cur); cur = ''; } else cur += ch; } res.push(cur); return res; };
+          return lines.slice(1).map(l => { const c = cells(l); const name = nameIdx >= 0 ? c[nameIdx] : [c[firstIdx], lastIdx >= 0 ? c[lastIdx] : ''].filter(Boolean).join(' '); return { name, phones:phoneIdxs.flatMap(i => String(c[i] || '').split(':::')) }; });
+        }
+        // plain list: "Naam 0300 1234567" or "Naam, 0300..." per line
+        return lines.map(l => { const m = l.match(/(\+?\d[\d\s\-()]{6,})/); const phone = m ? m[1] : ''; const name = l.replace(phone, '').replace(/[,;:\t-]+/g, ' ').trim(); return { name, phones:[phone] }; });
+      };
+      const zxOpenImport = async () => {
+        setImpSearch(''); setImpRoute(''); setImpPaste(''); setImpList([]); setImpOpen(true);
+        const cap = window.__zahiCap;
+        if (!zxIsNative() || !cap?.Contacts) return;
+        try {
+          setImpBusy('Contacts parhe ja rahe hain…');
+          const perm = await cap.Contacts.requestPermissions();
+          if (perm?.contacts !== 'granted' && perm?.contacts !== 'limited') { setImpBusy(''); triggerToast('Contacts ki ijazat nahi mili. Phone ki Settings → Apps → Zahi Water → Permissions se Contacts on karein.', 'error'); return; }
+          const res = await cap.Contacts.getContacts({ projection:{ name:true, phones:true } });
+          const rows = (res?.contacts || []).map(c => ({ name:c?.name?.display || [c?.name?.given, c?.name?.family].filter(Boolean).join(' '), phones:(c?.phones || []).map(p => p.number) }));
+          setImpList(zxBuildImportList(rows));
+          setImpBusy('');
+        } catch (error) {
+          setImpBusy('');
+          triggerToast(`Contacts nahi khule: ${error?.message || error}`, 'error');
+        }
+      };
+      const zxImportFile = async (file) => {
+        if (!file) return;
+        const text = await file.text();
+        const rows = zxParseContactsText(text);
+        const list = zxBuildImportList(rows);
+        setImpList(list);
+        triggerToast(list.length ? `${list.length} contacts mile.` : 'Is file mein koi contact nahi mila.', list.length ? 'success' : 'error');
+      };
+      const zxImportAdd = () => {
+        const picked = impList.filter(r => r.checked && !r.exists);
+        if (!picked.length) return triggerToast('Pehle contacts par tick lagayein.', 'error');
+        const stamp = new Date().toISOString();
+        let pool = [...customers];
+        const made = picked.map(r => {
+          const id = createSequenceId('CUS', pool);
+          const c = { id, name:r.name, phone:r.phone, address:'', area:impRoute.trim(), emptyGallons:0, creditBalance:0, securityDeposit:0, preferredProductId:'prod-19l', activeStatus:true, fromContacts:true, date:checkinDate, createdAt:stamp, updatedAt:stamp, deviceId:getCloudDeviceId(), syncStatus:'pending', deleted:false };
+          pool = [...pool, c];
+          return c;
+        });
+        setCustomers(prev => [...prev, ...made]);
+        recordActivity('Contacts se customers', 'Customers', `${made.length} naye customers${impRoute ? ` (${impRoute})` : ''}`);
+        setImpOpen(false);
+        if (!impRoute.trim()) { setCustView('new'); setMCustFilter('new'); }
+        triggerToast(`${made.length} customers ban gaye.${impRoute.trim() ? '' : ' Route aur address "Naye (route nahi)" filter se bharein.'}`, 'success');
+      };
+      const zxBulkRoute = () => {
+        const route = bulkRoute.trim();
+        if (!route) return triggerToast('Route ka naam likhein ya chunein.', 'error');
+        if (!bulkSel.length) return triggerToast('Pehle customers par tick lagayein.', 'error');
+        const stamp = new Date().toISOString();
+        setCustomers(prev => prev.map(c => bulkSel.includes(c.id) ? { ...c, area:route, updatedAt:stamp, syncStatus:'pending' } : c));
+        triggerToast(`${bulkSel.length} customers ko route "${route}" mil gaya.`, 'success');
+        setBulkSel([]); setBulkRoute('');
+      };
+      const zxBulkDelete = () => {
+        if (!bulkSel.length) return triggerToast('Pehle customers par tick lagayein.', 'error');
+        const targets = customers.filter(c => bulkSel.includes(c.id));
+        const withMoney = targets.filter(c => Number(c.creditBalance) || Number(c.emptyGallons) || Number(c.securityDeposit) || zxAllOrders().some(o => o.customerId === c.id) || payments.some(p => p.customerId === c.id));
+        if (withMoney.length) return triggerToast(`${withMoney.length} customers ka hisaab ya record maujood hai — unhein aik aik kar ke Khata se dekhein. Sirf khali naye customers aik saath hat sakte hain.`, 'error');
+        triggerConfirmModal('Customers hatayein', `${targets.length} customers hamesha ke liye hat jayenge. Pakka?`, 'danger', () => {
+          const stamp = new Date().toISOString();
+          targets.forEach(c => queuePermanentDelete('customers', c, 'Bulk delete (naye contacts)'));
+          setCustomers(prev => prev.filter(c => !bulkSel.includes(c.id)));
+          recordActivity('Customers hataye', 'Customers', `${targets.length} (bulk) ${stamp}`);
+          setBulkSel([]);
+          triggerToast(`${targets.length} customers hata diye.`, 'success');
+        });
+      };
+
+
+      // ===================== V1.6 RIDER EXPENSE / TARGET / THEME =====================
+      const zxApplyTheme = (t) => { document.documentElement.dataset.zahiTheme = t; };
+      const zxSetTheme = (t) => { setZxTheme(t); try { window.zahiStorage.setItem('zahi_theme', t); } catch (e) { /* ignore */ } zxApplyTheme(t); };
+      const zxMyRider = () => { const me = String(currentUser?.user || '').replace(/@.*/, '').trim().toLowerCase(); return activeRiders.find(r => String(r.name || '').trim().toLowerCase() === me) || null; };
+      const zxShrinkPhoto = (file) => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Tasveer nahi parhi gayi'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Tasveer kharab hai'));
+          img.onload = () => {
+            const max = 900; const k = Math.min(1, max / Math.max(img.width, img.height));
+            const canvas = document.createElement('canvas'); canvas.width = Math.round(img.width * k); canvas.height = Math.round(img.height * k);
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', 0.6));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+      const zxOpenRiderExpense = () => { const mine = zxMyRider(); setRxDraft({ riderId:mine?.id || selectedRouteRiderId || '', category:'Petrol', amount:'', note:'', photo:'' }); setRxOpen(true); };
+      const zxSaveRiderExpense = () => {
+        const rider = riders.find(r => r.id === rxDraft.riderId);
+        const amount = Math.round(Number(rxDraft.amount) || 0);
+        if (!rider) return triggerToast('Rider chunein.', 'error');
+        if (amount <= 0) return triggerToast('Raqam likhein.', 'error');
+        const stamp = new Date().toISOString();
+        const approved = !isStaffSession;
+        setExpenses(prev => [...prev, { id:createSequenceId('EXP', prev), category:rxDraft.category, amount, desc:rxDraft.note || `${rxDraft.category} (rider)`, date:checkinDate, expenseOwnerType:'Rider', staffUser:'', staffName:'', riderId:rider.id, riderName:rider.name, spentById:rider.id, spentByName:rider.name, receiptPhoto:rxDraft.photo || '', approval:approved ? 'approved' : 'pending', enteredBy:currentUser?.user || '', approvedBy:approved ? (currentUser?.user || '') : '', createdAt:stamp, updatedAt:stamp, deviceId:getCloudDeviceId(), syncStatus:'pending', deleted:false }]);
+        recordActivity('Rider kharcha', 'Expenses', `${rider.name}: ${zxRs(amount)} ${rxDraft.category}${approved ? '' : ' (manzoori baqi)'}`);
+        setRxOpen(false);
+        triggerToast(approved ? `${rider.name} ka kharcha ${zxRs(amount)} darj.` : `Kharcha ${zxRs(amount)} bhej diya — Admin manzoor karega.`, 'success');
+      };
+      const zxDecideExpense = (exp, ok) => {
+        if (isStaffSession) return triggerToast('Sirf Admin manzoor karta hai.', 'error');
+        const stamp = new Date().toISOString();
+        setExpenses(prev => prev.map(e => e.id === exp.id ? { ...e, approval:ok ? 'approved' : 'rejected', approvedBy:currentUser?.user || '', approvedAt:stamp, updatedAt:stamp } : e));
+        triggerToast(ok ? `${exp.riderName}: ${zxRs(exp.amount)} manzoor.` : `${exp.riderName} ka kharcha rad kar diya.`, ok ? 'success' : 'info');
+      };
+      const zxRiderTarget = (riderId) => { const own = Number(companySettings?.riderTargets?.[riderId]); return own > 0 ? own : (Number(companySettings?.riderTargetDefault) || 0); };
+      const zxSetRiderTarget = (riderId, value) => {
+        const v = Math.max(0, Math.round(Number(value) || 0));
+        setCompanySettings(prev => riderId === '*' ? { ...prev, riderTargetDefault:v } : { ...prev, riderTargets:{ ...(prev?.riderTargets || {}), [riderId]:v } });
+        zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString());
+      };
+      const zxRiderBottlesOn = (riderId, date) => zxAllOrders().filter(o => o.date === date && o.riderId === riderId && o.status === 'Delivered').reduce((t, o) => t + (Number(o.qty) || 0), 0);
+
       // Rider "Jama karwaya" (submitted) → Admin "Verify".
       const zxRiderSubmit = (row, date) => {
         const amount = Math.max(0, Number(row.cashInHand) || 0);
@@ -8619,6 +8798,28 @@
       }, []);
 
       useEffect(() => { if (window.zahiI18n && window.zahiI18n.get() !== zxLang) window.zahiI18n.set(zxLang); }, [zxLang]);
+      useEffect(() => { document.documentElement.dataset.zahiTheme = zxTheme; }, [zxTheme]);
+      // Feed the Android home screen widget (sale, homes left, cash in hand) — phone only.
+      useEffect(() => {
+        const cap = window.__zahiCap;
+        if (!currentUser || !cap?.Preferences || !cap?.Capacitor?.isNativePlatform?.()) return undefined;
+        const timer = setTimeout(() => {
+          try {
+            const sum = businessCalculationEngine.summarizeRange(checkinDate, checkinDate);
+            const routeAll = customers.filter(c => c.activeStatus && c.deleted !== true && !zxNeedsRoute(c) && (!zxFeat('schedule') || zxIsDue(c, checkinDate)));
+            const doneIds = new Set(zxAllOrders().filter(o => o.date === checkinDate && (o.status === 'Delivered' || o.status === 'Cancelled')).map(o => o.customerId));
+            const left = routeAll.filter(c => !doneIds.has(c.id)).length;
+            const mine = zxMyRider();
+            const riderRow = mine ? businessCalculationEngine.riderDayStats(checkinDate).find(r => r.rider.id === mine.id) : null;
+            const cash = riderRow ? riderRow.cashInHand : sum.cashInHand;
+            const showMoney = canViewDashboardRevenue || Boolean(riderRow);
+            const t = new Date();
+            const payload = { title:`${companySettings?.companyName || 'Zahi Water'} · ${checkinDate.slice(8)}/${checkinDate.slice(5, 7)}`, sale:canViewDashboardRevenue ? `Rs ${Math.round(sum.netSales).toLocaleString()}` : '—', left:String(left), cash:showMoney ? `Rs ${Math.round(cash).toLocaleString()}` : '—', when:`Update ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}` };
+            cap.Preferences.set({ key:'zw_widget', value:JSON.stringify(payload) }).then(() => cap.ZahiWidget?.refresh?.()).catch(() => {});
+          } catch (e) { /* widget is optional */ }
+        }, 1500);
+        return () => clearTimeout(timer);
+      }, [currentUser, orders, archivedOrders, payments, expenses, handovers, customers, checkinDate]);
       const zxChooseLang = (code) => { setZxLang(code); try { window.zahiStorage.setItem('zahi_lang', code); } catch (e) { /* ignore */ } window.zahiI18n?.set(code); setZxLangOpen(false); };
 
       // PC keyboard: type the PIN with number keys, Backspace to erase.
@@ -8669,7 +8870,7 @@
             <div className="zx-pin-foot">
               <button type="button" onClick={() => { setLoginMode('email'); setLoginUser(sel.email || ''); setLoginError(''); }}>PIN bhool gaye? Email se login</button>
               <div className="zx-pin-lang" data-no-i18n>{[['ru', 'Roman'], ['en', 'English'], ['ur', 'اردو']].map(([code, l]) => <button type="button" key={code} className={zxLang === code ? 'is-on' : ''} onClick={() => zxChooseLang(code)}>{l}</button>)}</div>
-              <span>Zahi Water Management · {APP_VERSION}</span>
+              <span>Zahi Water · {APP_VERSION}</span>
             </div>
           </div>
         );
@@ -8690,7 +8891,7 @@
                     {[['fa-route','Daily Route Sheet'],['fa-recycle','Empty Jars & Guarantee'],['fa-store','Wholesale'],['fa-shield-halved','100% Offline · Auto Daily Backup']].map(([icon,label]) => <div key={label} className="flex items-center gap-3"><span className="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center"><i className={`fa-solid ${icon}`}></i></span>{label}</div>)}
                   </div>
                 </div>
-                <div className="relative z-10 mt-4 md:mt-10 text-[11px] text-sky-100/90 font-semibold"><i className="fa-solid fa-droplet mr-1"></i>Zahi Water Management · {APP_VERSION}</div>
+                <div className="relative z-10 mt-4 md:mt-10 text-[11px] text-sky-100/90 font-semibold"><i className="fa-solid fa-droplet mr-1"></i>Zahi Water · {APP_VERSION}</div>
                 <i className="fa-solid fa-droplet absolute -right-10 -bottom-16 text-[260px] text-white/10"></i>
               </div>
               <div className="p-6 md:p-10">
@@ -8789,6 +8990,7 @@
           <div className="zm">
             {zmHead(`${zmDateLabel(checkinDate)} · ${zmShortName(currentUser?.user)}`, 'Aaj ki List', <>{zmSyncChip()}{zmLockChip()}</>)}
             {zmStats(showMoney ? [['Sale', zmNum(sum.netSales)], ['Cash', zmNum(sum.cashSales + sum.riderOrderCash), 'is-green'], ['Online', zmNum(sum.onlineSales), 'is-blue'], ['Udhaar', zmNum(sum.creditSales), 'is-amber']] : [['Baqi', pendingCount, 'is-amber'], ['Ho gaye', doneCount, 'is-green'], ['Kul', sortedRouteCustomers.length]])}
+            {zxFeat('riderReport') && selectedRouteRiderId && zxRiderTarget(selectedRouteRiderId) > 0 && (() => { const tg = zxRiderTarget(selectedRouteRiderId); const done = zxRiderBottlesOn(selectedRouteRiderId, checkinDate); const pct = Math.min(100, Math.round(done / tg * 100)); return <div className="zx-target is-aaj"><div><span>{activeRiders.find(r => r.id === selectedRouteRiderId)?.name} · aaj ka target</span><b>{done} / {tg} bottle{pct >= 100 ? ' 🎉' : ''}</b></div><i><em style={{ width:`${pct}%` }} className={pct >= 100 ? 'is-done' : ''}></em></i></div>; })()}
             {stale && !isStaffSession && <div className="zm-alert is-amber"><i className="fa-solid fa-triangle-exclamation"></i><div><b>{zmDateLabel(checkinDate)} ka din band nahi hua</b><span>Aaj {zmDateLabel(today)} hai. Pehle pichla din band karein taa ke entries sahi tareekh par jayein.</span></div><button type="button" onClick={handleTriggerDayClose}>Din Band</button></div>}
             {stale && isStaffSession && <div className="zm-alert is-amber"><i className="fa-solid fa-triangle-exclamation"></i><div><b>Tareekh {zmDateLabel(checkinDate)} par hai</b><span>Admin se kahein ke pichla din band kare.</span></div></div>}
             <div className="zm-pad">
@@ -9095,7 +9297,8 @@
           ['late', '15 din se nahi aaye', base.filter(c => c.activeStatus && daysSince(c) >= 15).length],
           ...(zxFeat('bottleAlert') ? [['alert', 'Bottle alert', base.filter(isAlert).length]] : []),
           ...(zxFeat('package') ? [['pkg', 'Package', base.filter(c => Number(c.pkgBottles) > 0).length]] : []),
-          ['off', 'Band', base.filter(c => !c.activeStatus).length]
+          ['off', 'Band', base.filter(c => !c.activeStatus).length],
+          ...(base.some(zxNeedsRoute) ? [['new', 'Naye (route nahi)', base.filter(zxNeedsRoute).length]] : [])
         ];
         const rules = zmParseSmart(mCustSearch);
         const understood = [rules.minDue !== undefined ? `udhaar ≥ Rs ${rules.minDue.toLocaleString()}` : '', rules.minJars !== undefined ? `khali bottle ≥ ${rules.minJars}` : '', rules.minDays !== undefined ? `${rules.minDays}+ din se delivery nahi` : '', rules.words.length ? `"${rules.words.join(' ')}"` : ''].filter(Boolean);
@@ -9106,6 +9309,7 @@
           if (mCustFilter === 'alert' && !isAlert(c)) return false;
           if (mCustFilter === 'pkg' && !(Number(c.pkgBottles) > 0)) return false;
           if (mCustFilter === 'off' && c.activeStatus) return false;
+          if (mCustFilter === 'new' && !zxNeedsRoute(c)) return false;
           if (rules.minDue !== undefined && !((Number(c.creditBalance) || 0) >= rules.minDue)) return false;
           if (rules.minJars !== undefined && !((Number(c.emptyGallons) || 0) >= rules.minJars)) return false;
           if (rules.minDays !== undefined && !(daysSince(c) >= rules.minDays)) return false;
@@ -9127,19 +9331,20 @@
         const totalJars = list.reduce((t, c) => t + Math.max(0, Number(c.emptyGallons) || 0), 0);
         return (
           <div className="zm">
-            {zmHead(`${base.length} customers`, 'Customers', <>{canOpenTab('customers') && <button type="button" className="zm-chip-white" onClick={() => { openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'customers')); setCustFormOpen(true); }}><i className="fa-solid fa-plus"></i>Naya</button>}</>)}
+            {zmHead(`${base.length} customers`, 'Customers', <>{hasPermission('edit-records') && <button type="button" className="zm-chip-white" onClick={zxOpenImport}><i className="fa-solid fa-address-book"></i>Contacts</button>}{canOpenTab('customers') && <button type="button" className="zm-chip-white" onClick={() => { openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'customers')); setCustFormOpen(true); }}><i className="fa-solid fa-plus"></i>Naya</button>}</>)}
             <div className="zm-bigsearch"><i className="fa-solid fa-wand-magic-sparkles"></i><input value={mCustSearch} onChange={e => setMCustSearch(e.target.value)} placeholder='Likhein: "udhaar 1000 se zyada", "bottle 3+", "15 din", naam…' />{mCustSearch && <button type="button" onClick={() => setMCustSearch('')}><i className="fa-solid fa-xmark"></i></button>}</div>
             <div className="zm-pad">
               {understood.length > 0 && <div className="zm-understood"><i className="fa-solid fa-check"></i>Samajh gaya: {understood.join(' · ')} — <b>{list.length} mile</b></div>}
               <div className="zm-row-chips is-scroll">{filters.map(([k, label, count]) => <button type="button" key={k} className={mCustFilter === k ? (k === 'due' ? 'is-on is-amber' : 'is-on') : ''} onClick={() => setMCustFilter(k)}>{label} <small>{count}</small></button>)}</div>
+              {mCustFilter === 'new' && hasPermission('edit-records') && <div className="zi-bulk is-m"><button type="button" onClick={() => setBulkSel(bulkSel.length === shown.length ? [] : shown.map(c => c.id))}><i className={`fa-solid ${bulkSel.length && bulkSel.length === shown.length ? 'fa-square-check' : 'fa-square'} mr-1`}></i>Sab</button><span>{bulkSel.length} chune</span><input list="zi-mbulk-routes" value={bulkRoute} onChange={e => setBulkRoute(e.target.value)} placeholder="Route" /><datalist id="zi-mbulk-routes">{[...new Set(customers.map(c => c.area).filter(Boolean))].sort().map(r => <option key={r} value={r} />)}</datalist><button type="button" className="is-main" onClick={zxBulkRoute}>Route dein</button><button type="button" className="is-del" onClick={zxBulkDelete}><i className="fa-solid fa-trash"></i></button></div>}
               <div className="zm-sumline"><span>{list.length} customers</span><span>Udhaar <b className="is-amber">{zxRs(totalDue)}</b></span><span>Khali <b>{totalJars}</b></span></div>
               {(mCustFilter === 'due' || rules.minDue !== undefined) && zxFeat('udhaarReminder') && list.some(c => Number(c.creditBalance) > 0) && <button type="button" className="zm-btn is-wa mb-2" onClick={() => zxStartRemind(list.filter(c => Number(c.creditBalance) > 0), 'udhaar')}><i className="fa-brands fa-whatsapp mr-2"></i>In sab ko yaad-dihani ({list.filter(c => Number(c.creditBalance) > 0 && c.phone).length})</button>}
               {mCustFilter === 'pkg' && zxFeat('udhaarReminder') && list.some(c => Number(c.pkgBottles) <= 3) && <button type="button" className="zm-btn is-wa mb-2" onClick={() => zxStartRemind(list.filter(c => Number(c.pkgBottles) <= 3), 'package')}><i className="fa-brands fa-whatsapp mr-2"></i>Package khatam hone wale ({list.filter(c => Number(c.pkgBottles) <= 3).length})</button>}
               <div className="zm-clist">
                 {shown.map(c => { const d = daysSince(c); const due = Number(c.creditBalance) || 0; return (
                   <div key={c.id} className={`zm-ccard ${c.activeStatus ? '' : 'is-off'}`}>
-                    <div className="zm-ccard-top" onClick={() => zxOpenKhata(c)}>
-                      <span className="zm-av">{String(c.name || '?').slice(0, 2)}</span>
+                    <div className="zm-ccard-top" onClick={() => mCustFilter === 'new' ? setBulkSel(sel => sel.includes(c.id) ? sel.filter(x => x !== c.id) : [...sel, c.id]) : zxOpenKhata(c)}>
+                      {mCustFilter === 'new' ? <span className={`zm-av ${bulkSel.includes(c.id) ? 'is-dark' : ''}`}><i className={`fa-solid ${bulkSel.includes(c.id) ? 'fa-check' : 'fa-plus'}`}></i></span> : <span className="zm-av">{String(c.name || '?').slice(0, 2)}</span>}
                       <div className="min-w-0 flex-1"><b>{c.name}</b><small>{[c.area, Number(c.emptyGallons) > 0 ? `${c.emptyGallons} khali` : '', d === 999 ? 'kabhi nahi aaye' : d === 0 ? 'aaj' : `${d} din pehle`, zxFeat('package') && Number(c.pkgBottles) > 0 ? `package ${c.pkgBottles}` : ''].filter(Boolean).join(' · ')}</small></div>
                       <div className="zm-ccard-amt">{due > 0 ? <><small>Udhaar</small><b className="is-amber">{zxRs(due)}</b></> : due < 0 ? <><small>Advance</small><b className="is-green">{zxRs(-due)}</b></> : <small className="is-green">Saaf</small>}</div>
                     </div>
@@ -9189,10 +9394,21 @@
                 <div className="zm-split"><i style={{ width:`${cashAll / totalSplit * 100}%` }} className="is-c"></i><i style={{ width:`${sum.onlineSales / totalSplit * 100}%` }} className="is-o"></i><i style={{ width:`${sum.creditSales / totalSplit * 100}%` }} className="is-u"></i></div>
                 <div className="zm-split-legend"><span className="is-green">Cash {zmNum(cashAll)}</span><span className="is-blue">Online {zmNum(sum.onlineSales)}</span><span className="is-amber">Udhaar {zmNum(sum.creditSales)}</span></div>
               </div>}
+              <button type="button" className="zm-btn is-soft mt-3" onClick={zxOpenRiderExpense}><i className="fa-solid fa-gas-pump mr-2"></i>Rider ka kharcha daalein (petrol, marammat…)</button>
+              {(() => { const pend = expenses.filter(e => e.approval === 'pending' && e.deleted !== true); if (!pend.length) return null; return (
+                <div className="zm-box is-warn"><h3><i className="fa-solid fa-hourglass-half mr-2"></i>Manzoori baqi ({pend.length})</h3>
+                  {pend.map(e => <div key={e.id} className="zx-exp-row">
+                    {e.receiptPhoto ? <button type="button" className="zx-exp-ph" onClick={() => setRxPhotoView(e.receiptPhoto)}><img src={e.receiptPhoto} alt="raseed" /></button> : <span className="zx-exp-ph is-none"><i className="fa-solid fa-receipt"></i></span>}
+                    <span className="flex-1 min-w-0"><b>{e.riderName} · {zxRs(e.amount)}</b><small>{e.category}{e.desc ? ` · ${e.desc}` : ''} · {zmDateLabel(e.date)}</small></span>
+                    {!isStaffSession ? <><button type="button" className="is-ok" onClick={() => zxDecideExpense(e, true)}><i className="fa-solid fa-check"></i></button><button type="button" className="is-no" onClick={() => zxDecideExpense(e, false)}><i className="fa-solid fa-xmark"></i></button></> : <em>intezar</em>}
+                  </div>)}
+                </div>); })()}
               <div className="zm-subhead">Har banday ka cash</div>
               {rows.map(r => { const st = stageOf(r); const sb = subOf(r); const tr = todayRider(r); const draft = zxVerifyDraft[r.rider.id] ?? String(sb?.amount ?? Math.max(0, r.cashInHand)); return (
                 <div key={r.rider.id} className="zm-person">
                   <div className="zm-person-top"><span className="zm-av">{String(r.rider.name || '?').slice(0, 2)}</span><div className="flex-1 min-w-0"><b>{r.rider.name}</b><small>Rider · {tr.homes} ghar · {tr.bottles} bottle{r.creditAmount > 0 ? ` · udhaar ${zmNum(r.creditAmount)}` : ''}</small></div><b className="zm-person-amt">{zxRs(st === 2 ? r.receivedCash : st === 1 ? sb.amount : r.cashInHand)}</b></div>
+                  {zxFeat('riderReport') && zxRiderTarget(r.rider.id) > 0 && (() => { const tg = zxRiderTarget(r.rider.id); const pct = Math.min(100, Math.round(tr.bottles / tg * 100)); return <div className="zx-target"><div><span>Aaj ka target</span><b>{tr.bottles} / {tg} bottle{pct >= 100 ? ' 🎉' : ''}</b></div><i><em style={{ width:`${pct}%` }} className={pct >= 100 ? 'is-done' : ''}></em></i></div>; })()}
+                  {r.expenses > 0 && <p className="zm-hint">Kharcha (manzoor): {zxRs(r.expenses)} — cash se kam ho gaya</p>}
                   <div className="zm-stages">{['Haath mein', 'Jama', 'Verify'].map((t, i) => <span key={t} className={i <= st ? 'is-on' : ''}>{t}</span>)}</div>
                   {st === 0 && <button type="button" className="zm-btn is-amber mt-2" onClick={() => zxRiderSubmit(r, date)}>Jama karwaya ({zxRs(Math.max(0, r.cashInHand))})</button>}
                   {st === 1 && !isStaffSession && <div className="zm-verify"><input type="number" inputMode="numeric" value={draft} onChange={e => setZxVerifyDraft(p => ({ ...p, [r.rider.id]:e.target.value }))} /><button type="button" onClick={() => zxRiderVerify(r, date, draft)}>Verify — mil gaya</button></div>}
@@ -9206,9 +9422,12 @@
               </div>}
               {zxFeat('riderReport') && !isStaffSession && <div className="zm-box">
                 <h3>Rider Report · {zxMonthLabel(ym)}</h3>
+                {(() => { const best = [...riderMonth].sort((a, b) => b.bottles - a.bottles)[0]; return best && best.bottles > 0 ? <div className="zx-best"><i className="fa-solid fa-trophy"></i><span>Mahine ka behtareen rider: <b>{best.r.name}</b> — {best.bottles} bottle, {best.deliveries} ghar</span></div> : null; })()}
                 <div className="zm-lrow is-head is-5"><span>Rider</span><span>Ghar</span><span>Btl</span><span>Cash</span><span>Comm.</span></div>
                 {riderMonth.map(x => <div key={x.r.id} className="zm-lrow is-5"><span className="zm-lname">{x.r.name}</span><span>{x.deliveries}</span><span>{x.bottles}</span><span>{zmNum(x.cash)}</span><span className="is-green">{zmNum(x.commission)}</span></div>)}
                 {!riderMonth.length && <div className="zm-empty is-small">Is mahine abhi koi rider delivery nahi</div>}
+                <div className="zm-inline"><span>Roz ka target (har rider, bottle)</span><input type="number" inputMode="numeric" defaultValue={Number(companySettings?.riderTargetDefault) || ''} placeholder="0" onBlur={e => { zxSetRiderTarget('*', e.target.value); triggerToast('Target save.', 'success'); }} /></div>
+                {activeRiders.length > 1 && <details className="zx-tdetails"><summary>Har rider ka alag target</summary>{activeRiders.map(r => <div key={r.id} className="zm-inline"><span>{r.name}</span><input type="number" inputMode="numeric" defaultValue={Number(companySettings?.riderTargets?.[r.id]) || ''} placeholder={String(Number(companySettings?.riderTargetDefault) || 0)} onBlur={e => zxSetRiderTarget(r.id, e.target.value)} /></div>)}</details>}
                 <div className="zm-inline"><span>Commission fi bottle (Rs)</span><input type="number" inputMode="numeric" defaultValue={perBottle || ''} placeholder="0" onBlur={e => { const v = Math.max(0, Number(e.target.value) || 0); if (v !== perBottle) { setCompanySettings(prev => ({ ...prev, riderPerBottle:v })); zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString()); triggerToast('Commission rate save.', 'success'); } }} /></div>
                 {zxFeat('export') && <button type="button" className="zm-btn is-soft mt-2" onClick={() => zxExportCsv(`Rider-Report-${ym}`, [['Rider','Delivery','Bottle','Cash','Commission'], ...riderMonth.map(x => [x.r.name, x.deliveries, x.bottles, x.cash, x.commission])])}><i className="fa-solid fa-file-excel mr-2"></i>Excel</button>}
               </div>}
@@ -9274,6 +9493,69 @@
           })()}
 
 
+
+          {impOpen && (() => {
+            const q = impSearch.trim().toLowerCase();
+            const shown = impList.filter(r => !q || r.name.toLowerCase().includes(q) || r.phone.includes(q.replace(/\D/g, '') || '~'));
+            const pickable = shown.filter(r => !r.exists);
+            const picked = impList.filter(r => r.checked && !r.exists).length;
+            const allOn = pickable.length > 0 && pickable.every(r => r.checked);
+            const routes = [...new Set(customers.map(c => c.area).filter(Boolean))].sort();
+            return (
+              <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setImpOpen(false); }}>
+                <div className="zm-modal is-wide zi">
+                  <div className="zm-modal-head"><i className="fa-solid fa-address-book"></i><div><h3>Contacts se customers</h3><p>{impList.length ? `${impList.length} contacts · ${impList.filter(r => r.exists).length} pehle se customer` : 'Naam aur number aayenge, address baad mein'}</p></div></div>
+                  <div className="zm-modal-body">
+                    {impBusy && <div className="zm-empty is-small"><i className="fa-solid fa-spinner fa-spin"></i>{impBusy}</div>}
+                    {!impList.length && !impBusy && <div className="zi-src">
+                      {zxIsNative() && <button type="button" className="zm-btn is-dark" onClick={zxOpenImport}><i className="fa-solid fa-address-book mr-2"></i>Phone ke contacts kholein</button>}
+                      <label className="zm-btn is-soft"><i className="fa-solid fa-file-import mr-2"></i>Contacts file (VCF / CSV) chunein<input type="file" accept=".vcf,.csv,.txt,text/vcard,text/csv,text/plain" className="hidden" onChange={e => zxImportFile(e.target.files?.[0])} /></label>
+                      <p className="zm-hint">PC par: contacts.google.com → Export → "vCard" ya "Google CSV" file yahan chunein. Ya neeche naam aur number ki list paste karein (har line mein aik).</p>
+                      <textarea value={impPaste} onChange={e => setImpPaste(e.target.value)} rows={5} placeholder={'Naveed Store 0300 1234567\nFaisal School, 0312-7654321'} className="zi-paste"></textarea>
+                      <button type="button" className="zm-btn is-soft" disabled={!impPaste.trim()} onClick={() => { const list = zxBuildImportList(zxParseContactsText(impPaste)); setImpList(list); if (!list.length) triggerToast('Is list mein naam/number nahi mile.', 'error'); }}>List banayein</button>
+                    </div>}
+                    {impList.length > 0 && <>
+                      <div className="zi-tools">
+                        <div className="zm-search"><i className="fa-solid fa-magnifying-glass"></i><input value={impSearch} onChange={e => setImpSearch(e.target.value)} placeholder="Naam ya number dhoondein…" /></div>
+                        <button type="button" className={`zi-all ${allOn ? 'is-on' : ''}`} onClick={() => { const keys = new Set(pickable.map(r => r.key)); setImpList(list => list.map(r => keys.has(r.key) ? { ...r, checked:!allOn } : r)); }}><i className={`fa-solid ${allOn ? 'fa-square-check' : 'fa-square'}`}></i>{q ? 'Yeh sab' : 'Sab'}</button>
+                      </div>
+                      <div className="zi-list">
+                        {shown.slice(0, 400).map(r => <label key={r.key} className={`zi-row ${r.exists ? 'is-exists' : ''} ${r.checked ? 'is-on' : ''}`}>
+                          <input type="checkbox" checked={r.checked} disabled={r.exists} onChange={() => setImpList(list => list.map(x => x.key === r.key ? { ...x, checked:!x.checked } : x))} />
+                          <span className="zi-av">{r.name.slice(0, 2)}</span>
+                          <span className="zi-who"><b>{r.name}</b><small>{r.phone || 'number nahi'}</small></span>
+                          {r.exists && <em>pehle se maujood</em>}
+                        </label>)}
+                        {shown.length > 400 && <div className="zm-empty is-small">Aur {shown.length - 400} — search se dhoondein</div>}
+                        {!shown.length && <div className="zm-empty is-small">Koi contact nahi mila</div>}
+                      </div>
+                      <div className="zi-route"><span>Route (ikhtiyari)</span><input list="zi-routes" value={impRoute} onChange={e => setImpRoute(e.target.value)} placeholder="Khaali chhorein to baad mein" /><datalist id="zi-routes">{routes.map(r => <option key={r} value={r} />)}</datalist></div>
+                    </>}
+                  </div>
+                  <div className="zm-modal-foot"><button type="button" className="zm-btn is-soft" onClick={() => setImpOpen(false)}>Band karein</button>{impList.length > 0 && <button type="button" className="zm-btn is-dark" disabled={!picked} onClick={zxImportAdd}>{picked} customers add karein</button>}</div>
+                </div>
+              </div>
+            );
+          })()}
+
+
+          {rxOpen && (
+            <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setRxOpen(false); }}>
+              <div className="zm-modal">
+                <div className="zm-modal-head"><i className="fa-solid fa-gas-pump"></i><div><h3>Rider ka kharcha</h3><p>{isStaffSession ? 'Admin manzoor karega, phir cash se kam hoga' : 'Foran darj ho jayega'}</p></div></div>
+                <div className="zm-modal-body zx-rx">
+                  <select value={rxDraft.riderId} onChange={e => setRxDraft(d => ({ ...d, riderId:e.target.value }))}><option value="">Rider chunein</option>{activeRiders.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select>
+                  <div className="zx-rx-cats">{['Petrol', 'Marammat', 'Khana', 'Doosra'].map(c => <button type="button" key={c} className={rxDraft.category === c ? 'is-on' : ''} onClick={() => setRxDraft(d => ({ ...d, category:c }))}>{c}</button>)}</div>
+                  <input type="number" inputMode="numeric" value={rxDraft.amount} onChange={e => setRxDraft(d => ({ ...d, amount:e.target.value }))} placeholder="Raqam (Rs)" className="is-big" />
+                  <input value={rxDraft.note} onChange={e => setRxDraft(d => ({ ...d, note:e.target.value }))} placeholder="Note (ikhtiyari)" />
+                  <label className="zx-rx-photo">{rxDraft.photo ? <img src={rxDraft.photo} alt="raseed" /> : <><i className="fa-solid fa-camera"></i><span>Raseed ki tasveer (ikhtiyari)</span></>}<input type="file" accept="image/*" capture="environment" className="hidden" onChange={async e => { const f = e.target.files?.[0]; if (!f) return; try { const p = await zxShrinkPhoto(f); setRxDraft(d => ({ ...d, photo:p })); } catch (err) { triggerToast(err.message, 'error'); } }} /></label>
+                </div>
+                <div className="zm-modal-foot"><button type="button" className="zm-btn is-soft" onClick={() => setRxOpen(false)}>Band karein</button><button type="button" className="zm-btn is-dark" onClick={zxSaveRiderExpense}>{isStaffSession ? 'Manzoori ke liye bhejein' : 'Darj karein'}</button></div>
+              </div>
+            </div>
+          )}
+          {rxPhotoView && <div className="zx-pin-setup-wrap" onMouseDown={() => setRxPhotoView('')}><img src={rxPhotoView} alt="raseed" className="zx-rx-big" /></div>}
+
           {zxLangOpen && (
             <div className="zx-pin-setup-wrap" onMouseDown={e => { if (e.target === e.currentTarget) setZxLangOpen(false); }}>
               <div className="zm-modal" data-no-i18n>
@@ -9299,6 +9581,11 @@
                       <input type="checkbox" checked={on} disabled={isStaffSession} onChange={e => zxSetFeat(f.id, e.target.checked)} /><i className="zm-switch"></i>
                     </label>
                   ); })}
+                  <label className={`zm-feat ${companySettings?.showZahiBrand !== false ? 'is-on' : ''}`}>
+                    <span className="zm-feat-icon"><i className="fa-solid fa-receipt"></i></span>
+                    <span className="flex-1 min-w-0"><b>Bill par Zahi Tech</b><small>Bill ke neeche: Software: Zahi Water by Zahi Tech · 03018820444</small></span>
+                    <input type="checkbox" checked={companySettings?.showZahiBrand !== false} disabled={isStaffSession} onChange={e => { const on = e.target.checked; setCompanySettings(prev => ({ ...prev, showZahiBrand:on })); zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString()); }} /><i className="zm-switch"></i>
+                  </label>
                   {zxFeat('bottleAlert') && <div className="zm-inline"><span>Bottle alert jab khali bottle itni ya zyada hon</span><input type="number" inputMode="numeric" defaultValue={Number(companySettings?.bottleAlertLimit) || 5} onBlur={e => { const v = Math.max(1, Number(e.target.value) || 5); setCompanySettings(prev => ({ ...prev, bottleAlertLimit:v })); zahiStorage.setItem('neer_company_settings_stamp', new Date().toISOString()); }} /></div>}
                 </div>
                 <div className="zm-modal-foot"><button type="button" className="zm-btn is-dark" onClick={() => setZxFeaturesOpen(false)}>Theek hai</button></div>
@@ -9340,7 +9627,7 @@
                   <div className="bg-white border border-slate-200 shadow-sm p-4 rounded-xl font-mono text-[11px] text-slate-800 leading-relaxed max-w-[280px] mx-auto">
                     <div className="text-center border-b border-dashed border-slate-300 pb-3 mb-3">
                       {printSettings?.showLogo !== false && <img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="w-28 h-auto mx-auto mb-1 grayscale contrast-200" />}
-                      {printSettings?.showHeaderLine1!==false&&<h4 className="font-black m-0" style={{fontSize:`${Number(printSettings?.headerLine1FontSize||14)}px`}}>{printSettings?.headerLine1 || printSettings?.headerText || companySettings?.companyName || companySettings?.softwareName || 'Zahi Water Management'}</h4>}
+                      {printSettings?.showHeaderLine1!==false&&<h4 className="font-black m-0" style={{fontSize:`${Number(printSettings?.headerLine1FontSize||14)}px`}}>{printSettings?.headerLine1 || printSettings?.headerText || companySettings?.companyName || companySettings?.softwareName || 'Zahi Water'}</h4>}
                       {printSettings?.showHeaderLine2!==false&&<p className="m-0 font-bold text-slate-700" style={{fontSize:`${Number(printSettings?.headerLine2FontSize||10)}px`}}>{printSettings?.headerLine2 || `Contact: ${companySettings?.phone || ''}`}</p>}
                       <p className="m-0 mt-1 pt-1 border-t border-dashed border-slate-400 text-[11px] font-black">{String(activeReceiptPreview.receiptTitle || '').includes('DEPOSIT') ? 'CASH DEPOSIT SLIP' : 'INVOICE'} #{activeReceiptPreview.invoiceId}</p>
                       {activeReceiptPreview.copyLabel&&<p className="m-0 text-[10px] font-black border border-slate-800 mt-1">{activeReceiptPreview.copyLabel}</p>}
@@ -9432,10 +9719,10 @@
 
                     <div className="border-b border-dashed border-slate-300 my-2"></div>
                     <div className="text-center font-bold text-slate-700 mt-2">
-                      {printSettings?.showFooterLine1!==false&&<p className="m-0" style={{fontSize:`${Number(printSettings?.footerLine1FontSize||8)}pt`,whiteSpace:'pre-line'}}>{printSettings?.footerLine1 || DEFAULT_PRINT_SETTINGS.footerLine1}</p>}
+                      {companySettings?.showZahiBrand!==false&&<p className="m-0" style={{fontSize:`${Number(printSettings?.footerLine1FontSize||8)}pt`,whiteSpace:'pre-line'}}>{printSettings?.footerLine1 || DEFAULT_PRINT_SETTINGS.footerLine1}</p>}
                       {printSettings?.showFooterLine2!==false&&<p className="m-0 mt-1" style={{fontSize:`${Number(printSettings?.footerLine2FontSize||9)}px`}}>{printSettings?.footerLine2 || 'T&C: Kindly verify all items and quantities before checkout.'}</p>}
                       {printSettings?.showFooterLine3!==false&&<p className="m-0 mt-1" style={{fontSize:`${Number(printSettings?.footerLine3FontSize||9)}px`}}>{printSettings?.footerLine3 || printSettings?.footerText || companySettings?.receiptFooter || 'Thank you for choosing NEER.'}</p>}
-                      <p className="m-0 mt-1 text-[8px]">Zahi Water Management {APP_VERSION}</p>
+
                     </div>
                   </div>
                 </div>
@@ -9468,7 +9755,7 @@
                 <div>
                   <div className="text-center">
                     {printSettings?.showLogo !== false && <img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="receipt-logo" />}
-                    {printSettings?.showHeaderLine1!==false&&<h3 className="m-0" style={{fontSize:`${Number(printSettings?.headerLine1FontSize||14)}px`}}>{printSettings?.headerLine1 || printSettings?.headerText || companySettings?.companyName || companySettings?.softwareName || 'Zahi Water Management'}</h3>}
+                    {printSettings?.showHeaderLine1!==false&&<h3 className="m-0" style={{fontSize:`${Number(printSettings?.headerLine1FontSize||14)}px`}}>{printSettings?.headerLine1 || printSettings?.headerText || companySettings?.companyName || companySettings?.softwareName || 'Zahi Water'}</h3>}
                     {printSettings?.showHeaderLine2!==false&&<p className="m-0" style={{fontSize:`${Number(printSettings?.headerLine2FontSize||10)}px`}}>{printSettings?.headerLine2 || `Contact: ${companySettings?.phone || ''}`}</p>}
                     <div className="dashed-line"></div>
                     <table className="w-full text-[10px] font-black">
@@ -9576,10 +9863,10 @@
 
                   <div className="dashed-line"></div>
                   <div className="text-center font-bold mt-2">
-                    {printSettings?.showFooterLine1!==false&&<p className="m-0" style={{fontSize:`${Number(printSettings?.footerLine1FontSize||8)}pt`,whiteSpace:'pre-line'}}>{printSettings?.footerLine1 || DEFAULT_PRINT_SETTINGS.footerLine1}</p>}
+                    {companySettings?.showZahiBrand!==false&&<p className="m-0" style={{fontSize:`${Number(printSettings?.footerLine1FontSize||8)}pt`,whiteSpace:'pre-line'}}>{printSettings?.footerLine1 || DEFAULT_PRINT_SETTINGS.footerLine1}</p>}
                     {printSettings?.showFooterLine2!==false&&<p className="m-0 mt-1" style={{fontSize:`${Number(printSettings?.footerLine2FontSize||9)}px`}}>{printSettings?.footerLine2 || 'T&C: Kindly verify all items and quantities before checkout.'}</p>}
                     {printSettings?.showFooterLine3!==false&&<p className="m-0 mt-1" style={{fontSize:`${Number(printSettings?.footerLine3FontSize||9)}px`}}>{printSettings?.footerLine3 || printSettings?.footerText || companySettings?.receiptFooter || 'Thank you for choosing NEER.'}</p>}
-                    <p className="m-0 mt-1 text-[8px]">Zahi Water Management {APP_VERSION}</p>
+
                   </div>
                 </div>
               )}
@@ -9588,7 +9875,7 @@
                 <div>
                   <div className="text-center">
                     {printSettings?.showLogo !== false && <img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="receipt-logo" />}
-                    <h3 className="text-sm font-extrabold m-0">{companySettings?.companyName || 'Zahi Water Management'}</h3>
+                    <h3 className="text-sm font-extrabold m-0">{companySettings?.companyName || 'Zahi Water'}</h3>
                     <p className="m-0 text-[9px]">Ledger Account Statement (POS-80)</p>
                     <div className="dashed-line"></div>
                   </div>
@@ -9635,7 +9922,7 @@
                   <div className="dashed-line"></div>
                   <div className="text-center text-[8px] mt-2">
                     <p className="m-0">End of Ledger Account Statement</p>
-                    <p className="m-0">{companySettings?.poweredBy || 'Powered by Zahi Apps'}</p>
+                    {companySettings?.showZahiBrand !== false && <p className="m-0">Software: Zahi Water by Zahi Tech · 03018820444</p>}
                   </div>
                 </div>
               )}
@@ -9872,7 +10159,7 @@
           <aside className={`zx-sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
             <div className="zx-brand">
               <div className="zx-brand-logo"><img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Logo" /></div>
-              <div className="zx-brand-text"><strong>{companySettings?.companyName || 'Neer Drinking Water'}</strong><span><i className="fa-solid fa-droplet mr-1"></i>Zahi Water Management</span></div>
+              <div className="zx-brand-text"><strong>{companySettings?.companyName || 'Neer Drinking Water'}</strong><span><i className="fa-solid fa-droplet mr-1"></i>Zahi Water</span></div>
               <button type="button" className="zx-collapse" title="Menu chhota / bara" onClick={() => { const next = !sidebarCollapsed; setSidebarCollapsed(next); zahiStorage.setItem('zahi_sidebar_collapsed', next ? '1' : '0'); }}><i className={`fa-solid ${sidebarCollapsed ? 'fa-angles-right' : 'fa-angles-left'}`}></i></button>
             </div>
             <button type="button" className="zx-search-btn" onClick={() => setQuickActionOpen(true)} title="Dhoondo / Quick Action (Ctrl+K)"><i className="fa-solid fa-magnifying-glass"></i><span>Dhoondo ya kaam chunein…</span><kbd>Ctrl K</kbd></button>
@@ -9903,7 +10190,7 @@
               <div className="zx-user">
                 <div className="zx-avatar">{String(currentUser?.user || 'ZW').slice(0, 2)}</div>
                 <div className="zx-user-text"><strong>{currentUser?.user}</strong>{currentUser?.master ? <span className="is-master"><i className="fa-solid fa-crown mr-1"></i>Master Admin</span> : <span>{currentUser?.role}</span>}</div>
-                <button type="button" className="zx-logout" title="Zabaan / Language" onClick={() => setZxLangOpen(true)}><i className="fa-solid fa-language"></i></button>{!isStaffSession && <button type="button" className="zx-logout" title="Features On/Off" onClick={() => setZxFeaturesOpen(true)}><i className="fa-solid fa-toggle-on"></i></button>}<button type="button" className="zx-logout" title="Lock (PIN se khulega)" onClick={handleLock}><i className="fa-solid fa-lock"></i></button><button type="button" className="zx-logout" title="Sign out (is device se)" onClick={() => triggerConfirmModal('Sign out', 'Is PC se sign out? Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut())}><i className="fa-solid fa-right-from-bracket"></i></button>
+                <button type="button" className="zx-logout" title="Dark / Roshan mode" onClick={() => zxSetTheme(zxTheme === 'dark' ? 'light' : 'dark')}><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i></button><button type="button" className="zx-logout" title="Zabaan / Language" onClick={() => setZxLangOpen(true)}><i className="fa-solid fa-language"></i></button>{!isStaffSession && <button type="button" className="zx-logout" title="Features On/Off" onClick={() => setZxFeaturesOpen(true)}><i className="fa-solid fa-toggle-on"></i></button>}<button type="button" className="zx-logout" title="Lock (PIN se khulega)" onClick={handleLock}><i className="fa-solid fa-lock"></i></button><button type="button" className="zx-logout" title="Sign out (is device se)" onClick={() => triggerConfirmModal('Sign out', 'Is PC se sign out? Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut())}><i className="fa-solid fa-right-from-bracket"></i></button>
               </div>
             </div>
           </aside>
@@ -9959,6 +10246,7 @@
                     </div>
                     <div className={`zx-sync-card ${syncTone}`}><i className="fa-solid fa-cloud"></i><div><strong>{cloudStatus}</strong><span>{cloudLastSync ? `Aakhri sync: ${new Date(cloudLastSync).toLocaleString()}` : 'Abhi sync nahi hua'}{pending ? ` · ${pending} entries baqi` : ''}</span></div>{isCloudOnline && <button type="button" onClick={() => connectFirebaseAndSync(true)}>Abhi Sync</button>}</div>
                     {isCloudOnline && <div className="zm-usage"><div><span>Aaj is device ka istemaal</span><b>{usage.r.toLocaleString()} parhna · {usage.w.toLocaleString()} likhna</b></div><i><em style={{ width:`${Math.min(100, usage.r / 500)}%` }}></em></i><small>Muft hadd (poore plant ki): 50,000 parhna + 20,000 likhna roz. Sync sirf naye badlaav laati hai.</small>{!isStaffSession && <button type="button" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Poora Sync', 'Sara data cloud se dobara milaya jayega (zyada reads lagte hain). Sirf tab karein jab koi entry na dikhe.', 'info', () => handleManualCloudSync()); }}>Poora Sync</button>}</div>}
+                    <button type="button" className="zm-sheet-btn" onClick={() => { zxSetTheme(zxTheme === 'dark' ? 'light' : 'dark'); setMobileMoreOpen(false); }}><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i><span><b>{zxTheme === 'dark' ? 'Roshan mode' : 'Dark mode'}</b><small>{zxTheme === 'dark' ? 'Safaid screen par wapas' : 'Raat ko aankhon par kam zor'}</small></span><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>
                     <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxLangOpen(true); }}><i className="fa-solid fa-language"></i><span><b>Zabaan / Language</b><small>English · Roman Urdu · اردو</small></span><i className="fa-solid fa-chevron-right"></i></button>
                     {!isStaffSession && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxFeaturesOpen(true); }}><i className="fa-solid fa-toggle-on"></i><span><b>Features On / Off</b><small>Schedule, rate, package, munafa, alerts…</small></span><i className="fa-solid fa-chevron-right"></i></button>}
                     {!mobileEditScreens ? <>
@@ -9974,7 +10262,7 @@
                       </div>
                     </>}
                     <button type="button" className="zm-signout" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Is phone se Sign out', 'Yeh account is phone se hat jayega. Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut()); }}><i className="fa-solid fa-right-from-bracket mr-2"></i>Is phone se Sign out / doosra account</button>
-                    <p className="zm-version">Zahi Water Management · {APP_VERSION}</p>
+                    <p className="zm-version">Zahi Water · {APP_VERSION}</p>
                   </div>
                 </div>}
               </>
@@ -9985,7 +10273,7 @@
             <div className="px-4 py-3 border-b border-white/20 flex items-center gap-3">
               <span className="text-sky-500 text-2xl"><i className="fa-solid fa-droplet text-sky-400"></i></span>
               <div>
-                <h1 className="text-lg font-bold text-white leading-none">{companySettings?.softwareName || 'Zahi Water Management'}</h1>
+                <h1 className="text-lg font-bold text-white leading-none">{companySettings?.softwareName || 'Zahi Water'}</h1>
                 <span className="text-[10px] text-white/90 font-semibold uppercase flex items-center gap-1 mt-1">
                   {isCloudOnline ? 'Live Online  -  Smart Water Plant Management' : (companySettings?.tagline || 'Smart Water Plant Management Software')}
                 </span>
@@ -11100,7 +11388,8 @@
               {/* TAB 6: CUSTOMER DIRECTORY */}
               {activeTab === 'customers' && (() => {
                 const base = filteredCustomers;
-                const list = base.filter(c => custView === 'all' || (custView === 'due' ? Number(c.creditBalance) > 0 : custView === 'jars' ? Number(c.emptyGallons) > 0 : Number(c.securityDeposit) > 0));
+                const list = base.filter(c => custView === 'all' || (custView === 'new' ? zxNeedsRoute(c) : custView === 'due' ? Number(c.creditBalance) > 0 : custView === 'jars' ? Number(c.emptyGallons) > 0 : Number(c.securityDeposit) > 0));
+                const newCount = customers.filter(c => c.deleted !== true && zxNeedsRoute(c)).length;
                 const live = customers.filter(c => c && c.deleted !== true);
                 const dueList = live.filter(c => Number(c.creditBalance) > 0);
                 const stats = [
@@ -11117,12 +11406,14 @@
                     </div>
 
                     <div className="zx-card mt-4">
-                      <div className="flex flex-col xl:flex-row gap-3 xl:items-center">
-                        <div className="relative flex-1"><i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-sky-600"></i><input type="search" value={custSearch} onChange={e => setCustSearch(e.target.value)} placeholder="Naam, mobile number, ID, route ya address se dhoondein…" className="w-full pl-10 pr-3 py-2.5 border rounded-xl text-sm" /></div>
+                      <div className="flex flex-col xl:flex-row xl:flex-wrap gap-3 xl:items-center">
+                        <div className="relative flex-1 min-w-[260px]"><i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-sky-600"></i><input type="search" value={custSearch} onChange={e => setCustSearch(e.target.value)} placeholder="Naam, mobile number, ID, route ya address se dhoondein…" className="w-full pl-10 pr-3 py-2.5 border rounded-xl text-sm" /></div>
                         <select value={areaFilter} onChange={e => setAreaFilter(e.target.value)} className="border rounded-xl px-3 py-2.5 text-sm font-bold min-w-[170px]"><option value="All">Tamam Routes</option>{[...new Set(customers.map(c => c.area).filter(Boolean))].sort().map(area => <option key={area} value={area}>{area}</option>)}</select>
-                        <div className="zx-seg">{[['all','Sab'],['due','Udhaar wale'],['jars','Bottles wale'],['guarantee','Guarantee']].map(([key,label]) => <button type="button" key={key} onClick={() => setCustView(key)} className={custView === key ? 'is-active' : ''}>{label}</button>)}</div>
+                        <div className="zx-seg">{[['all','Sab'],['due','Udhaar wale'],['jars','Bottles wale'],['guarantee','Guarantee'],...(newCount ? [['new',`Naye (route nahi) ${newCount}`]] : [])].map(([key,label]) => <button type="button" key={key} onClick={() => { setCustView(key); setBulkSel([]); }} className={custView === key ? 'is-active' : ''}>{label}</button>)}</div>
+                        {hasPermission('edit-records') && <button type="button" onClick={zxOpenImport} className="bg-white border border-teal-300 text-teal-800 font-black px-4 py-2.5 rounded-xl text-sm whitespace-nowrap"><i className="fa-solid fa-address-book mr-2"></i>Contacts se</button>}
                         <button type="button" onClick={() => setCustFormOpen(true)} className="bg-sky-600 text-white font-black px-5 py-2.5 rounded-xl text-sm whitespace-nowrap"><i className="fa-solid fa-user-plus mr-2"></i>Naya Customer</button>
                       </div>
+                      {custView === 'new' && hasPermission('edit-records') && <div className="zi-bulk"><button type="button" onClick={() => setBulkSel(bulkSel.length === list.length ? [] : list.map(c => c.id))}><i className={`fa-solid ${bulkSel.length && bulkSel.length === list.length ? 'fa-square-check' : 'fa-square'} mr-1`}></i>Sab chunein</button><span>{bulkSel.length} chune</span><input list="zi-bulk-routes" value={bulkRoute} onChange={e => setBulkRoute(e.target.value)} placeholder="Route" /><datalist id="zi-bulk-routes">{[...new Set(customers.map(c => c.area).filter(Boolean))].sort().map(r => <option key={r} value={r} />)}</datalist><button type="button" className="is-main" onClick={zxBulkRoute}>Route dein</button><button type="button" className="is-del" onClick={zxBulkDelete}><i className="fa-solid fa-trash mr-1"></i>Hatayein</button></div>}
                       <p className="text-[11px] text-slate-400 font-bold mt-2">{list.length} customer mile{(custSearch || areaFilter !== 'All' || custView !== 'all') && <button type="button" onClick={() => { setCustSearch(''); setAreaFilter('All'); setCustView('all'); }} className="ml-2 text-sky-700 underline">Filter hatayein</button>}</p>
                     </div>
 
@@ -11164,6 +11455,7 @@
                       {list.map((c, index) => (
                         <div key={c.id} className={`zx-cust-card zc ${c.activeStatus === false ? 'is-inactive' : ''}`}>
                           <div className="zc-top">
+                            {custView === 'new' && <input type="checkbox" className="zi-check" checked={bulkSel.includes(c.id)} onChange={() => setBulkSel(sel => sel.includes(c.id) ? sel.filter(x => x !== c.id) : [...sel, c.id])} />}
                             <span className={`zc-av ${tints[index % tints.length]}`}>{String(c.name || '?').slice(0, 2)}</span>
                             <div className="zc-who"><button type="button" onClick={() => zxOpenKhata(c)} title="Khata kholein">{c.name}</button><small>{[c.phone || 'Number nahi', c.area || 'Route nahi'].join(' · ')}</small>{c.address && <small className="is-addr">{c.address}</small>}</div>
                             <div className={`zc-due ${Number(c.creditBalance) > 0 ? 'is-due' : Number(c.creditBalance) < 0 ? 'is-adv' : ''}`}><small>{Number(c.creditBalance) < 0 ? 'Advance' : 'Udhaar'}</small><b>{zxRs(Math.abs(Number(c.creditBalance) || 0))}</b></div>
@@ -11460,7 +11752,7 @@
 
               {activeTab === 'wholesale' && wholesaleSubTab === 'reports' && (
                 <div className="space-y-4 animate-fadeIn">
-                  <div className="bg-white border rounded-xl p-4 flex flex-col lg:flex-row lg:items-end justify-between gap-3"><DateNavigator value={wholesaleOrderDate} onChange={setWholesaleOrderDate} label="Wholesale Report Date" /><div className="flex gap-2"><button type="button" onClick={()=>exportCSV(`MU-Wholesale-Report-${wholesaleOrderDate}.csv`,wholesaleOrders.filter(order=>order.date===wholesaleOrderDate))} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Export</button><button type="button" onClick={()=>printBusinessReport('Wholesale Sales Report',['Date','Invoice','Shop','Bill','Paid','Remaining','Status'],wholesaleOrders.filter(order=>order.date===wholesaleOrderDate).map(order=>[order.date,order.invoice,order.shopName,order.total,order.paid,order.remaining,order.status]))} className="bg-sky-600 text-white px-4 py-2 rounded-lg text-xs font-black">Print / PDF</button></div></div>
+                  <div className="bg-white border rounded-xl p-4 flex flex-col lg:flex-row lg:items-end justify-between gap-3"><DateNavigator value={wholesaleOrderDate} onChange={setWholesaleOrderDate} label="Wholesale Report Date" /><div className="flex gap-2"><button type="button" onClick={()=>exportCSV(`ZahiWater-Wholesale-Report-${wholesaleOrderDate}.csv`,wholesaleOrders.filter(order=>order.date===wholesaleOrderDate))} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Export</button><button type="button" onClick={()=>printBusinessReport('Wholesale Sales Report',['Date','Invoice','Shop','Bill','Paid','Remaining','Status'],wholesaleOrders.filter(order=>order.date===wholesaleOrderDate).map(order=>[order.date,order.invoice,order.shopName,order.total,order.paid,order.remaining,order.status]))} className="bg-sky-600 text-white px-4 py-2 rounded-lg text-xs font-black">Print / PDF</button></div></div>
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">{(()=>{const rows=wholesaleOrders.filter(order=>order.date===wholesaleOrderDate&&order.status!=='Cancelled');const sales=rows.reduce((sum,row)=>sum+Number(row.total||0),0);const paid=rows.reduce((sum,row)=>sum+Number(row.paid||0),0);const due=rows.reduce((sum,row)=>sum+Number(row.remaining||0),0);return [['Orders',rows.length],['Sales',`Rs. ${sales.toLocaleString()}`],['Received',`Rs. ${paid.toLocaleString()}`],['Outstanding',`Rs. ${due.toLocaleString()}`]].map(card=><div key={card[0]} className="bg-white border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">{card[0]}</p><p className="text-xl font-black text-sky-700">{card[1]}</p></div>)})()}</div>
                   <div className="bg-white border rounded-xl p-5 overflow-x-auto"><table className={`w-full text-xs ${compactTables?'neer-compact-table':''}`}><thead className="bg-slate-50"><tr>{['Invoice','Shop','Products','Bill','Paid','Remaining','Payment','Delivery'].map(h=><th key={h} className="p-3 text-left">{h}</th>)}</tr></thead><tbody>{wholesaleOrders.filter(order=>order.date===wholesaleOrderDate).map(order=><tr key={order.id} className="border-t"><td className="p-3 font-mono font-black">{order.invoice}</td><td className="p-3 font-black">{order.shopName}</td><td className="p-3">{getWholesaleOrderItems(order).map(item=>`${item.qty} ${item.unit||'Pack'} ${item.productName||''}`).join(', ')}</td><td className="p-3">Rs. {Number(order.total||0).toLocaleString()}</td><td className="p-3 text-emerald-700">Rs. {Number(order.paid||0).toLocaleString()}</td><td className="p-3 text-rose-700 font-black">Rs. {Number(order.remaining||0).toLocaleString()}</td><td className="p-3">{order.paymentMethod||order.collectionMode||'Credit'}</td><td className="p-3">{order.status}</td></tr>)}{wholesaleOrders.filter(order=>order.date===wholesaleOrderDate).length===0&&<tr><td colSpan="8" className="py-12 text-center text-slate-400">No wholesale orders on selected date.</td></tr>}</tbody></table></div>
                 </div>
@@ -11583,7 +11875,7 @@
                 </div>
               )}
 
-              {/* M&U COMMERCIAL DASHBOARD - UI ONLY; EXISTING CALCULATIONS AND STORAGE REMAIN UNCHANGED */}
+              {/* COMMERCIAL DASHBOARD - UI ONLY; EXISTING CALCULATIONS AND STORAGE REMAIN UNCHANGED */}
               {activeTab === 'dashboard' && (() => {
                 const rs = (n) => `Rs ${Math.round(Number(n) || 0).toLocaleString()}`;
                 const activeCustomers = customers.filter(c => c && c.deleted !== true && c.status !== 'Deleted');
@@ -11702,7 +11994,7 @@
                       </section>
                     </div>
 
-                    <footer className="zx-foot"><span>© 2026 Zahi Apps · Zahi Water Management</span><span><i className="fa-solid fa-shield-halved mr-1 text-emerald-500"></i>100% Offline · Version {APP_VERSION}</span></footer>
+                    <footer className="zx-foot"><span>© 2026 Zahi Tech · Zahi Water</span><span><i className="fa-solid fa-shield-halved mr-1 text-emerald-500"></i>100% Offline · Version {APP_VERSION}</span></footer>
                   </div>
                 );
               })()}
@@ -11727,7 +12019,7 @@
                     list.map(({ c, m }) => `<div class="bill"><div style="display:flex;justify-content:space-between"><b>${zxEscape(c.name)}</b><span class="muted">${zxEscape(c.phone || '')} · ${zxEscape(c.area || '')}</span></div>
                       <table><tr><th>Bottles</th><th>Deliveries</th><th class="r">Is mahine ka bill</th><th class="r">Kul baqi</th><th class="r">Khali bottles</th></tr>
                       <tr><td>${m.bottles}</td><td>${m.deliveries}</td><td class="r">${zxRs(m.bill)}</td><td class="r tot">${zxRs(Math.max(0, Number(c.creditBalance) || 0))}</td><td class="r">${Number(c.emptyGallons) || 0}</td></tr></table></div>`).join('') +
-                    `<p class="muted" style="margin-top:14px">Zahi Water Management · ${new Date().toLocaleString()}</p>`;
+                    `<p class="muted" style="margin-top:14px">Zahi Water · ${new Date().toLocaleString()}</p>`;
                   zxPrintHtml(`Mahana Bill ${billMonth}`, body);
                 };
                 return (
@@ -11773,7 +12065,7 @@
               {false && activeTab === 'dashboard' && (
                 <div className="space-y-6 animate-fadeIn font-semibold text-slate-700">
                   <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-sm">
-                    <div className="flex items-center gap-3 min-w-0">{printSettings?.showLogo !== false && <img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="w-12 h-12 object-contain rounded-lg bg-slate-50 border p-1"/>}<div className="min-w-0"><h3 className="text-sm font-black text-slate-800 truncate">{companySettings?.companyName || 'Zahi Water Management'} Dashboard</h3><p className="text-[10px] text-slate-400">{dashboardDateRange.start} to {dashboardDateRange.end}</p></div></div>
+                    <div className="flex items-center gap-3 min-w-0">{printSettings?.showLogo !== false && <img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="w-12 h-12 object-contain rounded-lg bg-slate-50 border p-1"/>}<div className="min-w-0"><h3 className="text-sm font-black text-slate-800 truncate">{companySettings?.companyName || 'Zahi Water'} Dashboard</h3><p className="text-[10px] text-slate-400">{dashboardDateRange.start} to {dashboardDateRange.end}</p></div></div>
                     <div className="flex gap-2 flex-wrap">{['Today','Last 7 Days','Last 30 Days','This Month'].map(range => <button type="button" key={range} onClick={()=>setDashboardRange(range)} className={`px-3 py-2 rounded-lg text-[10px] font-black ${dashboardRange === range ? 'bg-sky-600 text-white' : 'bg-slate-100 text-slate-600'}`}>{range}</button>)}</div>
                   </div>
                   <div className="grid grid-cols-2 md:grid-cols-3 neer-professional-grid gap-3">
@@ -12089,9 +12381,9 @@
                     {[['company','Company'],['modules','Modules On/Off'],['owner','Owner Control'],['receipt','Print Settings'],['device','Device Management'],['backup','Backup'],['recycle','Recycle Bin'],['notifications','Notifications'],['categories','Dynamic Lists'],['staff-permissions','Staff & Permissions'],['store-settings','Store Inventory Settings'],['theme','Theme'],['activity','Audit Log']].filter(tab => canOpenSettingsSubTab(tab[0])).map(tab=><button key={tab[0]} type="button" onClick={()=>setSettingsSubTab(tab[0])} className={`px-3 py-2 rounded-lg text-[10px] font-black ${settingsSubTab===tab[0]?'bg-sky-600 text-white':'bg-slate-100 text-slate-600'}`}>{tab[1]}</button>)}
                   </div>
 
-                  {settingsSubTab==='company'&&<div className="bg-white border rounded-xl p-6"><h3 className="font-black text-lg">Company Settings</h3><p className="text-xs text-slate-500 mt-1">Receipt, dashboard, PDF aur print branding yahan se control hogi. Offline JSON mein save aur Firebase sync dono active hain.</p><div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-5 mt-4"><div className="border rounded-xl p-4 bg-slate-50 text-center"><img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="max-h-24 max-w-full object-contain mx-auto mb-3"/><label className="inline-flex items-center justify-center gap-2 bg-sky-600 text-white px-4 py-2 rounded-lg text-[10px] font-black cursor-pointer"><i className="fa-solid fa-upload"></i> Upload Logo<input type="file" accept="image/*" className="hidden" onChange={e=>handleImageUploadSetting(e.target.files?.[0], 'company', 'logo')}/></label><button type="button" onClick={()=>updateCompanySetting('logo','')} className="block mx-auto mt-2 text-[10px] font-black text-slate-500">Use Default Logo</button><button type="button" onClick={saveCompanySettingsNow} className="block mx-auto mt-2 bg-emerald-600 text-white px-3 py-2 rounded-lg text-[10px] font-black">Save Logo / QR</button></div><div><div className="grid grid-cols-1 md:grid-cols-2 gap-3">{[['companyName','Company Name'],['phone','Phone'],['address','Address'],['email','Email'],['receiptFooter','Receipt Footer']].map(field=><div key={field[0]}><label className="block text-[10px] font-black uppercase text-slate-500 mb-1">{field[1]}</label><input value={(companySettings||{})[field[0]]||''} onChange={e=>updateCompanySetting(field[0],e.target.value)} className="w-full border rounded-lg px-3 py-2 text-xs"/></div>)}</div><button type="button" onClick={saveCompanySettingsNow} className="mt-4 bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Save Company Settings</button></div></div><div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4"><div className="border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">Software Brand</p><p className="font-black mt-1">{companySettings?.softwareName || 'Zahi Water Management'}</p></div><div className="border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">Support Email</p><p className="font-black mt-1 break-all">{companySettings?.supportEmail || 'mandu.softwearsolutions@gmail.com'}</p></div><div className="border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">Business Date</p><p className="font-black mt-1">{checkinDate}</p></div></div></div>}
+                  {settingsSubTab==='company'&&<div className="bg-white border rounded-xl p-6"><h3 className="font-black text-lg">Company Settings</h3><p className="text-xs text-slate-500 mt-1">Receipt, dashboard, PDF aur print branding yahan se control hogi. Offline JSON mein save aur Firebase sync dono active hain.</p><div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-5 mt-4"><div className="border rounded-xl p-4 bg-slate-50 text-center"><img src={companySettings?.logo || 'vendor/neer-pos-logo.png'} alt="Company Logo" className="max-h-24 max-w-full object-contain mx-auto mb-3"/><label className="inline-flex items-center justify-center gap-2 bg-sky-600 text-white px-4 py-2 rounded-lg text-[10px] font-black cursor-pointer"><i className="fa-solid fa-upload"></i> Upload Logo<input type="file" accept="image/*" className="hidden" onChange={e=>handleImageUploadSetting(e.target.files?.[0], 'company', 'logo')}/></label><button type="button" onClick={()=>updateCompanySetting('logo','')} className="block mx-auto mt-2 text-[10px] font-black text-slate-500">Use Default Logo</button><button type="button" onClick={saveCompanySettingsNow} className="block mx-auto mt-2 bg-emerald-600 text-white px-3 py-2 rounded-lg text-[10px] font-black">Save Logo / QR</button></div><div><div className="grid grid-cols-1 md:grid-cols-2 gap-3">{[['companyName','Company Name'],['phone','Phone'],['address','Address'],['email','Email'],['receiptFooter','Receipt Footer']].map(field=><div key={field[0]}><label className="block text-[10px] font-black uppercase text-slate-500 mb-1">{field[1]}</label><input value={(companySettings||{})[field[0]]||''} onChange={e=>updateCompanySetting(field[0],e.target.value)} className="w-full border rounded-lg px-3 py-2 text-xs"/></div>)}</div><button type="button" onClick={saveCompanySettingsNow} className="mt-4 bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Save Company Settings</button></div></div><div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4"><div className="border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">Software Brand</p><p className="font-black mt-1">{companySettings?.softwareName || 'Zahi Water'}</p></div><div className="border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">Support</p><p className="font-black mt-1 break-all">{companySettings?.supportEmail || 'Zahi Tech · 03018820444'}</p></div><div className="border rounded-xl p-4"><p className="text-[9px] uppercase text-slate-400 font-black">Business Date</p><p className="font-black mt-1">{checkinDate}</p></div></div></div>}
                   {settingsSubTab==='modules'&&<div className="bg-white border rounded-xl p-6"><h3 className="font-black text-lg">Modules On / Off</h3><p className="text-xs text-slate-500 mt-1">Jo module aap use nahi karte usay band kar dein — menu saaf aur simple rahega. Data kabhi delete nahi hota, dobara on karne par sab wapas aa jata hai.</p><div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 mt-5">{ZAHI_MODULE_OPTIONS.map(([id,label,icon])=>{const on=moduleSettings[id]!==false;return <button key={id} type="button" onClick={()=>{if(!isAdminSession)return triggerToast('Sirf Admin modules on/off kar sakta hai.','error');setModuleSettings(prev=>({...prev,[id]:!on}));recordActivity(on?'Module disabled':'Module enabled','Settings',label);}} className={`flex items-center justify-between gap-3 border rounded-xl p-4 text-left transition ${on?'bg-emerald-50 border-emerald-200':'bg-slate-50 border-slate-200 opacity-80'}`}><span className="flex items-center gap-3"><span className={`w-10 h-10 rounded-lg flex items-center justify-center ${on?'bg-emerald-600 text-white':'bg-slate-200 text-slate-500'}`}><i className={`fa-solid ${icon}`}></i></span><span><span className="block font-black text-sm text-slate-800">{label}</span><span className="block text-[10px] text-slate-500">{on?'Menu mein nazar aa raha hai':'Band hai (data mehfooz)'}</span></span></span><span className={`relative w-11 h-6 rounded-full shrink-0 ${on?'bg-emerald-500':'bg-slate-300'}`}><span className={`absolute top-0.5 w-5 h-5 bg-white rounded-full shadow transition-all ${on?'left-[22px]':'left-0.5'}`}></span></span></button>})}</div><p className="text-[10px] text-slate-500 mt-4">Dashboard, Daily Route Sheet, Dispatch & Counter POS, Customers, Empty Jars, Payments / Ledger aur Reports hamesha on rehte hain.</p></div>}
-                  {settingsSubTab==='owner'&&<div className="bg-white border rounded-xl p-6"><h3 className="font-black text-lg">Owner Control Center</h3><p className="text-xs text-slate-500 mt-1">Company, print, backup, device aur sync safety ka quick status.</p><div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-4">{[['Company',companySettings?.companyName || 'Zahi Water Management'],['Printer',printSettings?.printerName || 'Default Windows Printer'],['Current Device',currentDevice?.name || currentDeviceId],['Backup',lastBackupAt ? new Date(lastBackupAt).toLocaleString() : 'No backup yet']].map(card=><div key={card[0]} className="border rounded-xl p-4 bg-slate-50"><p className="text-[9px] uppercase text-slate-400 font-black">{card[0]}</p><p className="font-black mt-1 break-words">{card[1]}</p></div>)}</div><div className="flex flex-wrap gap-2 mt-4"><button onClick={()=>setSettingsSubTab('company')} className="bg-sky-600 text-white px-4 py-2 rounded-lg text-xs font-black">Company Settings</button><button onClick={()=>setSettingsSubTab('receipt')} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-xs font-black">Print Settings</button><button onClick={()=>setSettingsSubTab('backup')} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Backup Safety</button><button onClick={()=>setSettingsSubTab('device')} className="bg-amber-600 text-white px-4 py-2 rounded-lg text-xs font-black">Device Control</button></div></div>}
+                  {settingsSubTab==='owner'&&<div className="bg-white border rounded-xl p-6"><h3 className="font-black text-lg">Owner Control Center</h3><p className="text-xs text-slate-500 mt-1">Company, print, backup, device aur sync safety ka quick status.</p><div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-4">{[['Company',companySettings?.companyName || 'Zahi Water'],['Printer',printSettings?.printerName || 'Default Windows Printer'],['Current Device',currentDevice?.name || currentDeviceId],['Backup',lastBackupAt ? new Date(lastBackupAt).toLocaleString() : 'No backup yet']].map(card=><div key={card[0]} className="border rounded-xl p-4 bg-slate-50"><p className="text-[9px] uppercase text-slate-400 font-black">{card[0]}</p><p className="font-black mt-1 break-words">{card[1]}</p></div>)}</div><div className="flex flex-wrap gap-2 mt-4"><button onClick={()=>setSettingsSubTab('company')} className="bg-sky-600 text-white px-4 py-2 rounded-lg text-xs font-black">Company Settings</button><button onClick={()=>setSettingsSubTab('receipt')} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-xs font-black">Print Settings</button><button onClick={()=>setSettingsSubTab('backup')} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Backup Safety</button><button onClick={()=>setSettingsSubTab('device')} className="bg-amber-600 text-white px-4 py-2 rounded-lg text-xs font-black">Device Control</button></div></div>}
                   {settingsSubTab==='receipt'&&<div className="bg-white border rounded-xl p-6">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div><h3 className="font-black text-lg">Advanced Print & Receipt Center</h3><p className="text-xs text-slate-500 mt-1">Thermal printer settings are saved offline and synced through Firebase settings.</p></div><div className="flex flex-wrap gap-2"><button type="button" onClick={savePrintSettingsNow} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-black">Save Printer Settings</button><button type="button" onClick={resetPrinterSettingsNow} className="bg-red-600 text-white px-4 py-2 rounded-lg text-xs font-black">Reset Printer Settings</button><button type="button" onClick={previewTestReceipt} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-xs font-black"><i className="fa-solid fa-eye mr-1"></i>Preview</button><button type="button" onClick={printTestReceipt} className="bg-sky-600 text-white px-4 py-2 rounded-lg text-xs font-black"><i className="fa-solid fa-print mr-1"></i>Test Print</button></div></div>
                     <div className="grid grid-cols-1 lg:grid-cols-[1fr_240px] gap-5 mt-5">
@@ -12106,7 +12398,7 @@
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                           {[
-                            ['headerLine1','showHeaderLine1','headerLine1FontSize','Header Line 1',printSettings?.headerText || companySettings?.companyName || 'Zahi Water Management',14],
+                            ['headerLine1','showHeaderLine1','headerLine1FontSize','Header Line 1',printSettings?.headerText || companySettings?.companyName || 'Zahi Water',14],
                             ['headerLine2','showHeaderLine2','headerLine2FontSize','Header Line 2',`Contact: ${companySettings?.phone || ''}`,10],
                             ['footerLine1','showFooterLine1','footerLine1FontSize','Footer Line 1',DEFAULT_PRINT_SETTINGS.footerLine1,8],
                             ['footerLine2','showFooterLine2','footerLine2FontSize','Footer Line 2','T&C: Kindly verify all items and quantities before checkout.',9],
@@ -12138,7 +12430,7 @@
                       </div>
                       <div className="flex flex-wrap gap-3 mt-4">
                         <button type="button" onClick={()=>handleExportBackup('FullBackup')} className="bg-sky-600 text-white px-5 py-2.5 rounded-lg text-xs font-black"><i className="fa-solid fa-download mr-1"></i>Backup Save Karo (USB / D drive)</button>
-                                                <label className="bg-emerald-600 text-white px-5 py-2.5 rounded-lg text-xs font-black cursor-pointer"><i className="fa-solid fa-rotate-left mr-1"></i>Restore Backup (purana M&amp;U backup bhi)<input type="file" accept=".json,.zip,application/zip" onChange={handleImportBackup} className="hidden"/></label>
+                                                <label className="bg-emerald-600 text-white px-5 py-2.5 rounded-lg text-xs font-black cursor-pointer"><i className="fa-solid fa-rotate-left mr-1"></i>Restore Backup<input type="file" accept=".json,.zip,application/zip" onChange={handleImportBackup} className="hidden"/></label>
                       </div>
                       {window.zahiNative && <div className="mt-5 border border-emerald-200 bg-emerald-50/60 rounded-xl p-4">
                         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3"><div><h4 className="font-black text-sm text-emerald-800"><i className="fa-solid fa-shield-halved mr-2"></i>Auto Daily Backup (Offline)</h4><p className="text-[11px] text-emerald-900/80 mt-1">Har roz khud backup banta hai, aur software band karte waqt aaj ka backup update ho jata hai. Aakhri 30 din ke backup rakhe jate hain.</p></div>
@@ -12745,7 +13037,7 @@
             </div>
 
             <footer className="bg-white border-t border-slate-200 px-6 py-4 text-center text-xs text-slate-400 flex flex-col sm:flex-row sm:justify-between items-center gap-2 mt-auto font-bold">
-              <span>{companySettings?.poweredBy || 'Powered by Zahi Apps'} · Version {APP_VERSION}</span>
+              <span>{companySettings?.poweredBy || 'Zahi Tech'} · Version {APP_VERSION}</span>
               <span>Stable Local App Storage Active</span>
             </footer>
           </main>

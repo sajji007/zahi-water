@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Internal name kept so the saved login and data paths stay the same.
 app.setName('Zahi Water Management');
 
 // ---------------------------------------------------------------------------
@@ -218,7 +219,7 @@ function createWindow() {
     minHeight: 640,
     backgroundColor: '#0c4a6e',
     autoHideMenuBar: true,
-    title: 'Zahi Water Management',
+    title: 'Zahi Water',
     icon: path.join(__dirname, 'build', 'icon.png'),
     webPreferences: {
       contextIsolation: true,

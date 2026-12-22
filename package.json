@@ -1,7 +1,7 @@
 {
   "name": "zahi-water-management",
-  "version": "1.5.0",
-  "description": "Zahi Water Management - offline water plant software for Windows",
+  "version": "1.6.0",
+  "description": "Zahi Water - offline water plant software for Windows",
   "main": "main.cjs",
   "author": "Zahi Apps",
   "license": "UNLICENSED",
@@ -19,7 +19,7 @@
   },
   "build": {
     "appId": "pk.zahi.watermanagement",
-    "productName": "Zahi Water Management",
+    "productName": "Zahi Water",
     "copyright": "Zahi Apps",
     "asar": true,
     "files": [
@@ -44,11 +44,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Zahi Water Management",
-      "artifactName": "Zahi-Water-Management-Setup-V${version}.${ext}"
+      "shortcutName": "Zahi Water",
+      "artifactName": "Zahi-Water-Setup-V${version}.${ext}"
     },
     "portable": {
-      "artifactName": "Zahi-Water-Management-Portable-V${version}.${ext}"
+      "artifactName": "Zahi-Water-Portable-V${version}.${ext}"
     },
     "compression": "maximum",
     "electronLanguages": [
@@ -57,10 +57,12 @@
   },
   "dependencies": {
     "@aparajita/capacitor-biometric-auth": "^9.1.2",
+    "@capacitor-community/contacts": "^7.2.0",
     "@capacitor/android": "^7.6.11",
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.11",
     "@capacitor/filesystem": "^7.1.9",
+    "@capacitor/preferences": "^7.0.4",
     "@capacitor/share": "^7.0.4"
   }
 }

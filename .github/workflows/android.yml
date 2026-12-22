@@ -119,4 +119,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.name }}-build${{ github.run_number }}
-          files: dist-windows/Zahi-Water-Management-Portable-V*.exe
+          files: dist-windows/Zahi-Water-Portable-V*.exe

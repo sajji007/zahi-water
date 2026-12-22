@@ -4,4 +4,5 @@
     <string name="title_activity_main">Zahi Water</string>
     <string name="package_name">pk.zahi.water</string>
     <string name="custom_url_scheme">pk.zahi.water</string>
+    <string name="zw_desc">Aaj ki sale, baqi ghar aur cash</string>
 </resources>
