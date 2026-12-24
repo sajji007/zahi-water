@@ -44,7 +44,16 @@ jobs:
           path: android/zahi-ci.keystore
           key: zahi-app-keystore-v2
 
-      - name: Make the app key once (only if the cache did not have it)
+      - name: Use the permanent app key (saved in GitHub Secrets)
+        env:
+          ZAHI_APP_KEYSTORE_B64: ${{ secrets.ZAHI_APP_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ZAHI_APP_KEYSTORE_B64" ]; then
+            echo "$ZAHI_APP_KEYSTORE_B64" | base64 -d > android/zahi-ci.keystore
+            echo "Permanent key in use"
+          fi
+
+      - name: Make the app key once (only if neither the secret nor the cache had it)
         run: |
           if [ ! -f android/zahi-ci.keystore ]; then
             keytool -genkeypair -keystore android/zahi-ci.keystore -storepass zahiapp2026 -keypass zahiapp2026 -alias zahiapp -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Zahi Apps, O=Zahi Apps, C=PK"
