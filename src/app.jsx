@@ -1547,6 +1547,8 @@
       const [rxDraft, setRxDraft] = useState({ riderId:'', category:'Petrol', amount:'', note:'', photo:'' });
       const [rxPhotoView, setRxPhotoView] = useState('');
       const [zxTheme, setZxTheme] = useState(() => { try { return window.zahiStorage.getItem('zahi_theme') || 'light'; } catch (e) { return 'light'; } });
+      // After-call notification (phone only, each phone chooses for itself).
+      const [zxCallOn, setZxCallOn] = useState(() => { try { return window.zahiStorage.getItem('zahi_call_alert') === '1'; } catch (e) { return false; } });
       const [zxLang, setZxLang] = useState(() => { try { return window.zahiStorage.getItem('zahi_lang') || 'ru'; } catch (e) { return 'ru'; } });
       const [khataMonth, setKhataMonth] = useState('all');
       const [khataPay, setKhataPay] = useState({ open:false, amount:'', mode:'Cash', riderId:'', note:'' });
@@ -8820,6 +8822,64 @@
         }, 1500);
         return () => clearTimeout(timer);
       }, [currentUser, orders, archivedOrders, payments, expenses, handovers, customers, checkinDate]);
+      // Give the phone a small customer list so the after-call notification can say who called.
+      useEffect(() => {
+        const cap = window.__zahiCap;
+        if (!cap?.Preferences || !cap?.Capacitor?.isNativePlatform?.()) return undefined;
+        const timer = setTimeout(() => {
+          try {
+            const p = {};
+            if (currentUser && zxCallOn) {
+              customers.filter(c => c && c.deleted !== true).forEach(c => {
+                const row = [String(c.name || ''), Math.round(Number(c.creditBalance) || 0), Math.round(Number(c.emptyGallons) || 0), String(c.id || ''), String(c.area || '')];
+                [c.phone, c.whatsapp, c.phone2].forEach(raw => { const k = zxCleanPhone(raw); if (k.length >= 7 && !p[k]) p[k] = row; });
+              });
+            }
+            cap.Preferences.set({ key:'zw_cust_index', value:JSON.stringify({ p }) }).catch(() => {});
+            cap.Preferences.set({ key:'zw_call_on', value:(currentUser && zxCallOn) ? '1' : '0' }).catch(() => {});
+          } catch (e) { /* optional */ }
+        }, 1200);
+        return () => clearTimeout(timer);
+      }, [currentUser, customers, zxCallOn]);
+      // Tap on the after-call notification → open the khata, or the new-customer form filled in.
+      const zxCallActRef = useRef(null);
+      zxCallActRef.current = (o) => {
+        if (!o || !o.act) return;
+        const phone = zxCleanPhone(o.phone);
+        const found = o.cid ? customers.find(c => c.id === o.cid) : customers.find(c => c.deleted !== true && [c.phone, c.whatsapp, c.phone2].some(x => x && zxCleanPhone(x) === phone));
+        setMobileMoreOpen(false);
+        if (found) { setKhataCustomerId(found.id); return; }
+        if (!canOpenTab('customers')) { triggerToast('Customer banane ki ijazat nahi', 'error'); return; }
+        openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'customers'));
+        setNewCustName(String(o.name || ''));
+        setNewCustPhone(phone);
+        setCustFormOpen(true);
+      };
+      useEffect(() => {
+        const cap = window.__zahiCap;
+        if (!currentUser || !cap?.Preferences || !cap?.Capacitor?.isNativePlatform?.()) return undefined;
+        let handle = null; let alive = true;
+        const pick = () => cap.Preferences.get({ key:'zw_call_action' }).then(r => {
+          if (!alive || !r?.value) return;
+          cap.Preferences.remove({ key:'zw_call_action' }).catch(() => {});
+          let o = null; try { o = JSON.parse(r.value); } catch (e) { return; }
+          if (o.at && Date.now() - Number(o.at) > 24 * 3600 * 1000) return;
+          setTimeout(() => zxCallActRef.current?.(o), 300);
+        }).catch(() => {});
+        pick();
+        cap.App?.addListener?.('resume', () => setTimeout(pick, 250))?.then?.(h => { handle = h; });
+        return () => { alive = false; try { handle?.remove(); } catch (e) { /* ignore */ } };
+      }, [currentUser]);
+      const zxToggleCallAlert = async () => {
+        const cap = window.__zahiCap;
+        const next = !zxCallOn;
+        if (next && cap?.ZahiWidget?.callRequest) {
+          try { await cap.ZahiWidget.callRequest(); } catch (e) { /* ignore */ }
+          triggerToast('Phone par "Allow" dabayein — calls, contacts aur notification', 'success');
+        }
+        setZxCallOn(next);
+        try { window.zahiStorage.setItem('zahi_call_alert', next ? '1' : '0'); } catch (e) { /* ignore */ }
+      };
       const zxChooseLang = (code) => { setZxLang(code); try { window.zahiStorage.setItem('zahi_lang', code); } catch (e) { /* ignore */ } window.zahiI18n?.set(code); setZxLangOpen(false); };
 
       // PC keyboard: type the PIN with number keys, Backspace to erase.
@@ -10247,6 +10307,7 @@
                     <div className={`zx-sync-card ${syncTone}`}><i className="fa-solid fa-cloud"></i><div><strong>{cloudStatus}</strong><span>{cloudLastSync ? `Aakhri sync: ${new Date(cloudLastSync).toLocaleString()}` : 'Abhi sync nahi hua'}{pending ? ` · ${pending} entries baqi` : ''}</span></div>{isCloudOnline && <button type="button" onClick={() => connectFirebaseAndSync(true)}>Abhi Sync</button>}</div>
                     {isCloudOnline && <div className="zm-usage"><div><span>Aaj is device ka istemaal</span><b>{usage.r.toLocaleString()} parhna · {usage.w.toLocaleString()} likhna</b></div><i><em style={{ width:`${Math.min(100, usage.r / 500)}%` }}></em></i><small>Muft hadd (poore plant ki): 50,000 parhna + 20,000 likhna roz. Sync sirf naye badlaav laati hai.</small>{!isStaffSession && <button type="button" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Poora Sync', 'Sara data cloud se dobara milaya jayega (zyada reads lagte hain). Sirf tab karein jab koi entry na dikhe.', 'info', () => handleManualCloudSync()); }}>Poora Sync</button>}</div>}
                     <button type="button" className="zm-sheet-btn" onClick={() => { zxSetTheme(zxTheme === 'dark' ? 'light' : 'dark'); setMobileMoreOpen(false); }}><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i><span><b>{zxTheme === 'dark' ? 'Roshan mode' : 'Dark mode'}</b><small>{zxTheme === 'dark' ? 'Safaid screen par wapas' : 'Raat ko aankhon par kam zor'}</small></span><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>
+                    {zxIsNative() && <button type="button" className="zm-sheet-btn" onClick={zxToggleCallAlert}><i className="fa-solid fa-phone-volume"></i><span><b>Call ke baad alert</b><small>{zxCallOn ? 'On — har call ke baad customer / naya number' : 'Off — call ke baad number save karne ka option'}</small></span><i className={`fa-solid ${zxCallOn ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>}
                     <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxLangOpen(true); }}><i className="fa-solid fa-language"></i><span><b>Zabaan / Language</b><small>English · Roman Urdu · اردو</small></span><i className="fa-solid fa-chevron-right"></i></button>
                     {!isStaffSession && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxFeaturesOpen(true); }}><i className="fa-solid fa-toggle-on"></i><span><b>Features On / Off</b><small>Schedule, rate, package, munafa, alerts…</small></span><i className="fa-solid fa-chevron-right"></i></button>}
                     {!mobileEditScreens ? <>
