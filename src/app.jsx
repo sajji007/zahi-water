@@ -11572,7 +11572,7 @@
                       {!list.length && <div className="zx-card col-span-full"><div className="zx-empty"><i className="fa-solid fa-user-slash"></i>Koi customer nahi mila{!customers.length && <><br /><button type="button" onClick={() => setCustFormOpen(true)} className="mt-3 bg-sky-600 text-white px-4 py-2 rounded-lg text-xs font-black">Pehla customer banayein</button></>}</div></div>}
                     </div>
 
-                    {custFormOpen && <div className="fixed inset-0 z-[160] bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4" onMouseDown={e => { if (e.target === e.currentTarget) setCustFormOpen(false); }}>
+                    {custFormOpen && ReactDOM.createPortal(<div className="fixed inset-0 z-[160] bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4" onMouseDown={e => { if (e.target === e.currentTarget) setCustFormOpen(false); }}>
                       <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden animate-fadeIn">
                         <div className="zx-hero-main" style={{ borderRadius:0, padding:'18px 22px' }}><div className="relative z-10 flex items-center justify-between"><div><p className="zx-hero-greet">Customers</p><h3 className="text-xl font-black">Naya Customer Register</h3></div><button type="button" onClick={() => setCustFormOpen(false)} className="w-9 h-9 rounded-xl bg-white/15"><i className="fa-solid fa-xmark"></i></button></div></div>
                         <div className="p-6">
@@ -11591,7 +11591,8 @@
                         </div>
                         <div className="relative">
                           <label className="block text-xs font-bold text-slate-600 uppercase mb-1 font-semibold">Delivery Route Area *</label>
-                          <input type="text" value={newCustArea} onChange={e => handleAreaChange(e.target.value)} placeholder="Type route (e.g. Gulberg, Saddar)" className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:border-sky-500 font-semibold" required />
+                          {routesList.length > 0 && <div className="zx-route-pick">{routesList.map(r => <button type="button" key={r} className={String(newCustArea).trim().toLowerCase() === String(r).trim().toLowerCase() ? 'is-on' : ''} onClick={() => { setNewCustArea(r); setAreaSuggestions([]); }}>{r}</button>)}</div>}
+                          <input type="text" value={newCustArea} onChange={e => handleAreaChange(e.target.value)} placeholder={routesList.length ? "Upar se chunein, ya naya route likhein" : "Route likhein (e.g. Gulberg, Saddar)"} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:border-sky-500 font-semibold" required />
                         </div>
                         <button type="submit" className="w-full bg-sky-600 hover:bg-sky-700 text-white font-bold py-2.5 rounded-lg transition text-sm flex items-center justify-center gap-2">
                           <i className="fa-solid fa-plus text-xs"></i> Save Customer
@@ -11600,7 +11601,7 @@
                           <p className="text-[11px] text-slate-400 mt-3">Guarantee / security raqam save hone ke baad customer ke Khata mein daalein.</p>
                         </div>
                       </div>
-                    </div>}
+                    </div>, document.body)}
                   </div>
                 );
               })()}

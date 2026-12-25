@@ -873,3 +873,8 @@ html[data-zahi-lang="ur"] body { font-family: Inter, 'Noto Naskh Arabic', 'Segoe
 html[data-zahi-theme="dark"] { filter: invert(0.9) hue-rotate(180deg); background: #f4f6f6; }
 html[data-zahi-theme="dark"] img, html[data-zahi-theme="dark"] video, html[data-zahi-theme="dark"] .zx-rx-big { filter: invert(1) hue-rotate(180deg); }
 @media print { html[data-zahi-theme="dark"] { filter: none !important; } html[data-zahi-theme="dark"] img { filter: none !important; } }
+
+/* V1.6.3 — route pick chips in the new-customer form */
+.zx-route-pick{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 8px;max-height:96px;overflow-y:auto}
+.zx-route-pick button{border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;font-weight:800;font-size:12px;padding:6px 11px;border-radius:999px}
+.zx-route-pick button.is-on{background:#0f766e;border-color:#0f766e;color:#fff}
