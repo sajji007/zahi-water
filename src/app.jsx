@@ -1547,6 +1547,9 @@
       const [rxDraft, setRxDraft] = useState({ riderId:'', category:'Petrol', amount:'', note:'', photo:'' });
       const [rxPhotoView, setRxPhotoView] = useState('');
       const [zxTheme, setZxTheme] = useState(() => { try { return window.zahiStorage.getItem('zahi_theme') || 'light'; } catch (e) { return 'light'; } });
+      // PIN lock on this device (on by default). Off → app opens straight into the last account.
+      const [zxPinLockOn, setZxPinLockOn] = useState(() => { try { return window.zahiStorage.getItem('zahi_pin_lock') !== '0'; } catch (e) { return true; } });
+      const zxManualLockRef = useRef(false);
       // After-call notification (phone only, each phone chooses for itself).
       const [zxCallOn, setZxCallOn] = useState(() => { try { return window.zahiStorage.getItem('zahi_call_alert') === '1'; } catch (e) { return false; } });
       const [zxLang, setZxLang] = useState(() => { try { return window.zahiStorage.getItem('zahi_lang') || 'ru'; } catch (e) { return 'ru'; } });
@@ -6396,6 +6399,7 @@
           return setLoginError('Yeh account band (disabled) ya hata diya gaya hai. Admin se rabta karein.');
         }
         zxDevice.patch(acc.memberId, { fails:0, lockUntil:0, user:member.user, role:member.role, lastLoginAt:new Date().toISOString() });
+        try { window.zahiStorage.setItem('zahi_last_member', acc.memberId); } catch (e) { /* ignore */ }
         zxFinishLogin(member);
         triggerToast(`Khush aamdeed ${member.user}!`, 'success');
       };
@@ -6505,6 +6509,7 @@
         } catch (error) { /* cancelled */ }
       };
       const handleLock = () => {
+        zxManualLockRef.current = true;
         recordActivity('Lock', 'Security', `${currentUser?.user || 'User'} locked the app`);
         resetCounterSaleDraft();
         setActiveTab('daily-checkin');
@@ -8828,15 +8833,16 @@
         if (!cap?.Preferences || !cap?.Capacitor?.isNativePlatform?.()) return undefined;
         const timer = setTimeout(() => {
           try {
+            if (!currentUser) return; // locked: keep the last list so the after-call alert still works
             const p = {};
-            if (currentUser && zxCallOn) {
+            if (zxCallOn) {
               customers.filter(c => c && c.deleted !== true).forEach(c => {
                 const row = [String(c.name || ''), Math.round(Number(c.creditBalance) || 0), Math.round(Number(c.emptyGallons) || 0), String(c.id || ''), String(c.area || '')];
                 [c.phone, c.whatsapp, c.phone2].forEach(raw => { const k = zxCleanPhone(raw); if (k.length >= 7 && !p[k]) p[k] = row; });
               });
             }
             cap.Preferences.set({ key:'zw_cust_index', value:JSON.stringify({ p }) }).catch(() => {});
-            cap.Preferences.set({ key:'zw_call_on', value:(currentUser && zxCallOn) ? '1' : '0' }).catch(() => {});
+            cap.Preferences.set({ key:'zw_call_on', value:zxCallOn ? '1' : '0' }).catch(() => {});
           } catch (e) { /* optional */ }
         }, 1200);
         return () => clearTimeout(timer);
@@ -8879,6 +8885,28 @@
         }
         setZxCallOn(next);
         try { window.zahiStorage.setItem('zahi_call_alert', next ? '1' : '0'); } catch (e) { /* ignore */ }
+      };
+      // PIN lock OFF: open straight into the last account on this device (not after pressing Lock).
+      useEffect(() => {
+        if (zxPinLockOn || currentUser || zxManualLockRef.current || pinSetup) return;
+        const list = zxDevice.list();
+        if (!list.length) return;
+        let last = ''; try { last = window.zahiStorage.getItem('zahi_last_member') || ''; } catch (e) { /* ignore */ }
+        const acc = list.find(a => a.memberId === last) || list[0];
+        zxLoginDeviceAccount(acc);
+      }, [zxPinLockOn, currentUser, deviceAccounts]);
+      const zxTogglePinLock = () => {
+        const next = !zxPinLockOn;
+        const apply = () => {
+          setZxPinLockOn(next);
+          try { window.zahiStorage.setItem('zahi_pin_lock', next ? '1' : '0'); } catch (e) { /* ignore */ }
+          if (currentUser?.id) { try { window.zahiStorage.setItem('zahi_last_member', currentUser.id); } catch (e) { /* ignore */ } }
+          recordActivity('PIN lock', 'Security', `${currentUser?.user || 'User'} turned PIN lock ${next ? 'ON' : 'OFF'} on this device`);
+          triggerToast(next ? 'PIN lock ON — app kholte waqt PIN maangega.' : 'PIN lock OFF — app seedha khulega.', 'success');
+        };
+        if (next) { apply(); return; }
+        setMobileMoreOpen(false);
+        triggerConfirmModal('PIN lock band karein?', 'Is phone par app bina PIN ke seedha khul jayegi. Jis ke haath phone hoga woh app dekh sakega. Band karein?', 'info', apply);
       };
       const zxChooseLang = (code) => { setZxLang(code); try { window.zahiStorage.setItem('zahi_lang', code); } catch (e) { /* ignore */ } window.zahiI18n?.set(code); setZxLangOpen(false); };
 
@@ -10308,6 +10336,7 @@
                     {isCloudOnline && <div className="zm-usage"><div><span>Aaj is device ka istemaal</span><b>{usage.r.toLocaleString()} parhna · {usage.w.toLocaleString()} likhna</b></div><i><em style={{ width:`${Math.min(100, usage.r / 500)}%` }}></em></i><small>Muft hadd (poore plant ki): 50,000 parhna + 20,000 likhna roz. Sync sirf naye badlaav laati hai.</small>{!isStaffSession && <button type="button" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Poora Sync', 'Sara data cloud se dobara milaya jayega (zyada reads lagte hain). Sirf tab karein jab koi entry na dikhe.', 'info', () => handleManualCloudSync()); }}>Poora Sync</button>}</div>}
                     <button type="button" className="zm-sheet-btn" onClick={() => { zxSetTheme(zxTheme === 'dark' ? 'light' : 'dark'); setMobileMoreOpen(false); }}><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i><span><b>{zxTheme === 'dark' ? 'Roshan mode' : 'Dark mode'}</b><small>{zxTheme === 'dark' ? 'Safaid screen par wapas' : 'Raat ko aankhon par kam zor'}</small></span><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>
                     {zxIsNative() && <button type="button" className="zm-sheet-btn" onClick={zxToggleCallAlert}><i className="fa-solid fa-phone-volume"></i><span><b>Call ke baad alert</b><small>{zxCallOn ? 'On — har call ke baad customer / naya number' : 'Off — call ke baad number save karne ka option'}</small></span><i className={`fa-solid ${zxCallOn ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>}
+                    {Boolean(currentUser && zxDevice.find(currentUser.id)?.pinHash) && <button type="button" className="zm-sheet-btn" onClick={zxTogglePinLock}><i className="fa-solid fa-lock"></i><span><b>PIN lock</b><small>{zxPinLockOn ? 'On — app kholte waqt PIN maangega' : 'Off — app seedha khulti hai'}</small></span><i className={`fa-solid ${zxPinLockOn ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>}
                     <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxLangOpen(true); }}><i className="fa-solid fa-language"></i><span><b>Zabaan / Language</b><small>English · Roman Urdu · اردو</small></span><i className="fa-solid fa-chevron-right"></i></button>
                     {!isStaffSession && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxFeaturesOpen(true); }}><i className="fa-solid fa-toggle-on"></i><span><b>Features On / Off</b><small>Schedule, rate, package, munafa, alerts…</small></span><i className="fa-solid fa-chevron-right"></i></button>}
                     {!mobileEditScreens ? <>
