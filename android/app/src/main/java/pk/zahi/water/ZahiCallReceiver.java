@@ -39,13 +39,16 @@ public class ZahiCallReceiver extends BroadcastReceiver {
         SharedPreferences cap = ctx.getSharedPreferences(STORE, Context.MODE_PRIVATE);
         if (!"1".equals(cap.getString("zw_call_on", "0"))) return;
         String state = intent.getStringExtra(TelephonyManager.EXTRA_STATE);
-        SharedPreferences st = ctx.getSharedPreferences("zw_call_state", Context.MODE_PRIVATE);
-        if (TelephonyManager.EXTRA_STATE_RINGING.equals(state) || TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
-            st.edit().putBoolean("inCall", true).apply();
-            return;
+        // Both the manifest receiver and the service receiver may get the same broadcast: only one goes on.
+        synchronized (ZahiCallReceiver.class) {
+            SharedPreferences st = ctx.getSharedPreferences("zw_call_state", Context.MODE_PRIVATE);
+            if (TelephonyManager.EXTRA_STATE_RINGING.equals(state) || TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
+                st.edit().putBoolean("inCall", true).commit();
+                return;
+            }
+            if (!TelephonyManager.EXTRA_STATE_IDLE.equals(state) || !st.getBoolean("inCall", false)) return;
+            st.edit().putBoolean("inCall", false).commit();
         }
-        if (!TelephonyManager.EXTRA_STATE_IDLE.equals(state) || !st.getBoolean("inCall", false)) return;
-        st.edit().putBoolean("inCall", false).apply();
         final PendingResult pending = goAsync();
         final Context app = ctx.getApplicationContext();
         // The call log entry is written a moment after the call ends.
@@ -67,6 +70,18 @@ public class ZahiCallReceiver extends BroadcastReceiver {
         return d;
     }
 
+    static PendingIntent openApp(Context ctx, int req, String act, String phone, String name, String cid) {
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        open.setAction("pk.zahi.water.CALL_" + act + "_" + req);
+        open.putExtra("zw_act", act);
+        open.putExtra("zw_phone", phone);
+        open.putExtra("zw_name", name == null ? "" : name);
+        open.putExtra("zw_cid", cid);
+        open.putExtra("zw_at", System.currentTimeMillis());
+        return PendingIntent.getActivity(ctx, req, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     static void handleLastCall(Context ctx) {
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return;
         String number = null, cachedName = null; long id = 0, date = 0; int type = 0;
@@ -79,9 +94,11 @@ public class ZahiCallReceiver extends BroadcastReceiver {
         }
         if (number == null || number.trim().isEmpty()) return;
         if (System.currentTimeMillis() - date > 3 * 60 * 60 * 1000L) return;
-        SharedPreferences st = ctx.getSharedPreferences("zw_call_state", Context.MODE_PRIVATE);
-        if (st.getLong("lastId", -1) == id) return;
-        st.edit().putLong("lastId", id).apply();
+        synchronized (ZahiCallReceiver.class) {
+            SharedPreferences st = ctx.getSharedPreferences("zw_call_state", Context.MODE_PRIVATE);
+            if (st.getLong("lastId", -1) == id) return;
+            st.edit().putLong("lastId", id).commit();
+        }
 
         String phone = clean(number);
         String contactName = cachedName;
@@ -129,15 +146,8 @@ public class ZahiCallReceiver extends BroadcastReceiver {
             ch.setDescription("Har call ke baad batata hai ke number customer hai ya nahi");
             nm.createNotificationChannel(ch);
         }
-        Intent open = new Intent(ctx, MainActivity.class);
-        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        open.putExtra("zw_act", act);
-        open.putExtra("zw_phone", phone);
-        open.putExtra("zw_name", contactName == null ? "" : contactName);
-        open.putExtra("zw_cid", cid);
-        open.putExtra("zw_at", System.currentTimeMillis());
-        int req = (int) (id & 0x7fffffff);
-        PendingIntent pi = PendingIntent.getActivity(ctx, req, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int req = (int) (id & 0x0fffffff);
+        PendingIntent pi = openApp(ctx, req * 4, act, phone, contactName, cid);
         NotificationCompat.Builder nb = new NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(R.drawable.zw_ic_call)
                 .setContentTitle(title)
@@ -146,8 +156,16 @@ public class ZahiCallReceiver extends BroadcastReceiver {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)
-                .setContentIntent(pi)
-                .addAction(0, btn, pi);
+                .setContentIntent(pi);
+        boolean orderOn = !"0".equals(ctx.getSharedPreferences(STORE, Context.MODE_PRIVATE).getString("zw_call_order", "1"));
+        if (cust != null && orderOn) {
+            nb.addAction(0, "Order likho", openApp(ctx, req * 4 + 1, "order", phone, contactName, cid));
+            nb.addAction(0, "Khata", pi);
+        } else if (cust != null) {
+            nb.addAction(0, "Khata kholein", pi);
+        } else {
+            nb.addAction(0, btn, pi);
+        }
         try {
             if (Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
                 NotificationManagerCompat.from(ctx).notify(7700, nb.build());

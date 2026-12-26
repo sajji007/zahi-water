@@ -1,6 +1,6 @@
 {
   "name": "zahi-water-management",
-  "version": "1.6.3",
+  "version": "1.7.0",
   "description": "Zahi Water - offline water plant software for Windows",
   "main": "main.cjs",
   "author": "Zahi Apps",

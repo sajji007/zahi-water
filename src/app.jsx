@@ -1550,6 +1550,20 @@
       // PIN lock on this device (on by default). Off → app opens straight into the last account.
       const [zxPinLockOn, setZxPinLockOn] = useState(() => { try { return window.zahiStorage.getItem('zahi_pin_lock') !== '0'; } catch (e) { return true; } });
       const zxManualLockRef = useRef(false);
+      // V1.7: call order, duplicates, route order, call-alert helper
+      const [zxQuickOrder, setZxQuickOrder] = useState(null);
+      const [zxDupOpen, setZxDupOpen] = useState(false);
+      const [zxDupKeep, setZxDupKeep] = useState({});
+      const [zxSeqOpen, setZxSeqOpen] = useState(false);
+      const [zxSeqRoute, setZxSeqRoute] = useState('');
+      const [zxSeqList, setZxSeqList] = useState([]);
+      const [zxCallHelp, setZxCallHelp] = useState(false);
+      const [zxBatteryFree, setZxBatteryFree] = useState(null);
+      // Per-phone on/off for V1.7 features (each phone chooses; all on by default).
+      const [zxDevFeats, setZxDevFeats] = useState(() => { try { return JSON.parse(window.zahiStorage.getItem('zahi_dev_feat') || '{}') || {}; } catch (e) { return {}; } });
+      const zxDev = (id) => zxDevFeats[id] !== false;
+      const zxToggleDev = (id) => setZxDevFeats(prev => { const next = { ...prev, [id]:prev[id] === false }; try { window.zahiStorage.setItem('zahi_dev_feat', JSON.stringify(next)); } catch (e) { /* ignore */ } return next; });
+      const [zxDevOpen, setZxDevOpen] = useState(false);
       // After-call notification (phone only, each phone chooses for itself).
       const [zxCallOn, setZxCallOn] = useState(() => { try { return window.zahiStorage.getItem('zahi_call_alert') === '1'; } catch (e) { return false; } });
       const [zxLang, setZxLang] = useState(() => { try { return window.zahiStorage.getItem('zahi_lang') || 'ru'; } catch (e) { return 'ru'; } });
@@ -4262,6 +4276,10 @@
         const routeCusts = customers.filter(c => (selectedCheckinRoute === 'All' || c.area === selectedCheckinRoute) && c.activeStatus && !zxNeedsRoute(c))
           .filter(c => zxShowAllDue || !zxFeat('schedule') || zxIsDue(c, checkinDate) || processedOrdersMap[c.id] || pendingOrdersMap[c.id]);
 
+        const seqOf = c => (c.routeSeq !== '' && c.routeSeq !== null && c.routeSeq !== undefined && Number.isFinite(Number(c.routeSeq))) ? Number(c.routeSeq) : null;
+        const anySeq = routeCusts.some(c => seqOf(c) !== null);
+        const areaRank = {}; routeCusts.forEach(c => { if (!(c.area in areaRank)) areaRank[c.area] = Object.keys(areaRank).length; });
+        const origIdx = {}; routeCusts.forEach((c, i) => { origIdx[c.id] = i; });
         return routeCusts.map(cust => {
           const processedInfo = processedOrdersMap[cust.id];
           return {
@@ -4272,7 +4290,16 @@
         }).sort((a, b) => {
           if (a.isProcessed && !b.isProcessed) return 1;
           if (!a.isProcessed && b.isProcessed) return -1;
-          return 0;
+          // Phone orders for today come first.
+          const pa = pendingOrdersMap[a.id] ? 0 : 1; const pb = pendingOrdersMap[b.id] ? 0 : 1;
+          if (pa !== pb) return pa - pb;
+          // Street order from "Tarteeb" — only once someone has set it; otherwise the old order stays.
+          if (anySeq) {
+            if (selectedCheckinRoute === 'All' && a.area !== b.area) return areaRank[a.area] - areaRank[b.area];
+            const sa = seqOf(a); const sb = seqOf(b);
+            if (sa !== sb) return (sa === null ? 1e9 : sa) - (sb === null ? 1e9 : sb);
+          }
+          return origIdx[a.id] - origIdx[b.id];
         });
       }, [customers, selectedCheckinRoute, processedOrdersMap, pendingOrdersMap, zxShowAllDue, companySettings, checkinDate]);
 
@@ -8842,11 +8869,14 @@
               });
             }
             cap.Preferences.set({ key:'zw_cust_index', value:JSON.stringify({ p }) }).catch(() => {});
-            cap.Preferences.set({ key:'zw_call_on', value:zxCallOn ? '1' : '0' }).catch(() => {});
+            cap.Preferences.set({ key:'zw_call_order', value:zxDev('callOrder') ? '1' : '0' }).catch(() => {});
+            cap.Preferences.set({ key:'zw_call_on', value:zxCallOn ? '1' : '0' })
+              .then(() => (zxCallOn ? cap.ZahiWidget?.serviceStart?.() : cap.ZahiWidget?.serviceStop?.()))
+              .catch(() => {});
           } catch (e) { /* optional */ }
         }, 1200);
         return () => clearTimeout(timer);
-      }, [currentUser, customers, zxCallOn]);
+      }, [currentUser, customers, zxCallOn, zxDevFeats]);
       // Tap on the after-call notification → open the khata, or the new-customer form filled in.
       const zxCallActRef = useRef(null);
       zxCallActRef.current = (o) => {
@@ -8854,6 +8884,7 @@
         const phone = zxCleanPhone(o.phone);
         const found = o.cid ? customers.find(c => c.id === o.cid) : customers.find(c => c.deleted !== true && [c.phone, c.whatsapp, c.phone2].some(x => x && zxCleanPhone(x) === phone));
         setMobileMoreOpen(false);
+        if (found && o.act === 'order' && zxDev('callOrder')) { zxOpenQuickOrder(found); return; }
         if (found) { setKhataCustomerId(found.id); return; }
         if (!canOpenTab('customers')) { triggerToast('Customer banane ki ijazat nahi', 'error'); return; }
         openNavItem(PRIMARY_NAV_ITEMS.find(i => i.id === 'customers'));
@@ -8885,6 +8916,7 @@
         }
         setZxCallOn(next);
         try { window.zahiStorage.setItem('zahi_call_alert', next ? '1' : '0'); } catch (e) { /* ignore */ }
+        if (next) setTimeout(() => { setMobileMoreOpen(false); setZxCallHelp(true); }, 900);
       };
       // PIN lock OFF: open straight into the last account on this device (not after pressing Lock).
       useEffect(() => {
@@ -8908,6 +8940,112 @@
         setMobileMoreOpen(false);
         triggerConfirmModal('PIN lock band karein?', 'Is phone par app bina PIN ke seedha khul jayegi. Jis ke haath phone hoga woh app dekh sakega. Band karein?', 'info', apply);
       };
+      // ===================== V1.7 =====================
+      const zxActiveProducts = () => products.filter(pr => (pr.status || (pr.active === false ? 'Inactive' : 'Active')) === 'Active');
+      const zxOpenQuickOrder = (cust) => {
+        const list = zxActiveProducts();
+        const pid = (list.find(pr => pr.id === 'prod-19l') || list[0])?.id || 'prod-19l';
+        const existing = pendingOrdersMap[cust.id];
+        setZxQuickOrder({ customerId:cust.id, productId:existing?.product || pid, qty:Number(existing?.qty) || 1, editId:existing?.id || '' });
+      };
+      const zxSaveQuickOrder = () => {
+        const qo = zxQuickOrder; if (!qo) return;
+        const cust = customers.find(c => c.id === qo.customerId);
+        if (!cust) { setZxQuickOrder(null); return triggerToast('Customer nahi mila', 'error'); }
+        const qty = Math.max(1, Math.round(Number(qo.qty) || 1));
+        const stamp = new Date().toISOString();
+        if (qo.editId) {
+          setOrders(prev => prev.map(o => o.id === qo.editId ? { ...o, product:qo.productId, qty, paidQty:qty, updatedAt:stamp, syncStatus:'pending' } : o));
+        } else {
+          const id = formatInvoiceId(invoiceCounter);
+          setOrders(prev => [...prev, {
+            id, customerId:cust.id, customerName:cust.name, product:qo.productId, qty, paidQty:qty, freeQty:0,
+            time:'Asap', priority:'Normal', status:'Pending', paymentStatus:'Pending', date:checkinDate,
+            createdAt:stamp, updatedAt:stamp, saleTime:formatReceiptTime(stamp), staff:currentUser?.user || '',
+            riderId:'', riderName:'Unassigned', assignedAt:null, invoiceNo:id, inventoryTracked:true, source:'phone-call'
+          }]);
+          setInvoiceCounter(prev => prev + 1);
+        }
+        recordActivity('Phone order', 'Orders', `${cust.name}: ${products.find(pr => pr.id === qo.productId)?.name || qo.productId} × ${qty}`);
+        setZxQuickOrder(null);
+        triggerToast(`${cust.name} ka order aaj ki list mein sab se upar lag gaya.`, 'success');
+      };
+
+      // Same phone number on more than one customer.
+      const zxDupGroups = useMemo(() => {
+        const by = {};
+        customers.forEach(c => {
+          if (!c || c.deleted === true) return;
+          const k = zxCleanPhone(c.phone);
+          if (k.length < 10) return;
+          (by[k] = by[k] || []).push(c);
+        });
+        return Object.entries(by).filter(([, g]) => g.length > 1).map(([phone, list]) => ({ phone, list }));
+      }, [customers]);
+      const zxCustRecordCount = (id) => zxAllOrders().filter(o => o.customerId === id).length + payments.filter(pm => pm.customerId === id).length + emptyJarMovements.filter(mv => mv.customerId === id).length;
+      const zxDefaultKeep = (g) => [...g.list].sort((a, b) => (zxCustRecordCount(b.id) - zxCustRecordCount(a.id)) || String(a.createdAt || a.id).localeCompare(String(b.createdAt || b.id)))[0].id;
+      const zxMergeGroup = (g) => {
+        const keepId = zxDupKeep[g.phone] || zxDefaultKeep(g);
+        const keep = g.list.find(c => c.id === keepId);
+        const drop = g.list.filter(c => c.id !== keepId);
+        if (!keep || !drop.length) return;
+        triggerConfirmModal('Customers jodein', `${drop.map(c => c.name).join(', ')} ka saara hisaab "${keep.name}" mein chala jayega aur woh list se hat jayenge. Pakka?`, 'info', () => {
+          const stamp = new Date().toISOString();
+          const ids = new Set(drop.map(c => c.id));
+          const move = rec => (rec && ids.has(rec.customerId)) ? { ...rec, customerId:keep.id, customerName:keep.name, updatedAt:stamp, syncStatus:'pending', mergedFrom:rec.customerId } : rec;
+          setOrders(prev => prev.map(move));
+          setArchivedOrders(prev => prev.map(move));
+          setPayments(prev => prev.map(move));
+          setEmptyJarMovements(prev => prev.map(move));
+          const sum = key => drop.reduce((t, c) => t + (Number(c[key]) || 0), Number(keep[key]) || 0);
+          const fill = key => keep[key] || drop.map(c => c[key]).find(Boolean) || keep[key];
+          const merged = { ...keep, creditBalance:sum('creditBalance'), emptyGallons:sum('emptyGallons'), securityDeposit:sum('securityDeposit'),
+            address:fill('address'), area:fill('area'), whatsapp:fill('whatsapp'), fromContacts:keep.fromContacts && !fill('area') ? keep.fromContacts : false,
+            updatedAt:stamp, syncStatus:'pending' };
+          if (keep.pkgBottles !== undefined || drop.some(c => c.pkgBottles)) merged.pkgBottles = sum('pkgBottles');
+          drop.forEach(c => queuePermanentDelete('customers', c, `Jor diya: ${keep.name}`));
+          setCustomers(prev => prev.filter(c => !ids.has(c.id)).map(c => c.id === keep.id ? merged : c));
+          recordActivity('Customers jode', 'Customers', `${drop.map(c => `${c.name} (${c.id})`).join(', ')} → ${keep.name} (${keep.id})`);
+          triggerToast(`Jor diya — ab sirf "${keep.name}" hai.`, 'success');
+        });
+      };
+
+      // Street order of a route ("Tarteeb").
+      const zxSeqCustomers = (route) => customers
+        .filter(c => c && c.deleted !== true && c.activeStatus && !zxNeedsRoute(c) && c.area === route)
+        .sort((a, b) => {
+          const sa = Number.isFinite(Number(a.routeSeq)) && a.routeSeq !== '' && a.routeSeq != null ? Number(a.routeSeq) : 1e9;
+          const sb = Number.isFinite(Number(b.routeSeq)) && b.routeSeq !== '' && b.routeSeq != null ? Number(b.routeSeq) : 1e9;
+          return sa - sb;
+        });
+      const zxOpenSeq = () => {
+        const route = selectedCheckinRoute !== 'All' ? selectedCheckinRoute : (routesList[0] || '');
+        setZxSeqRoute(route);
+        setZxSeqList(zxSeqCustomers(route).map(c => c.id));
+        setZxSeqOpen(true);
+      };
+      const zxSeqMove = (idx, dir) => setZxSeqList(prev => {
+        const next = [...prev]; const to = dir === 'top' ? 0 : dir === 'end' ? next.length - 1 : idx + dir;
+        if (to < 0 || to >= next.length || to === idx) return prev;
+        const [it] = next.splice(idx, 1); next.splice(to, 0, it); return next;
+      });
+      const zxSaveSeq = () => {
+        const stamp = new Date().toISOString();
+        const pos = {}; zxSeqList.forEach((id, i) => { pos[id] = i + 1; });
+        setCustomers(prev => prev.map(c => pos[c.id] && Number(c.routeSeq) !== pos[c.id] ? { ...c, routeSeq:pos[c.id], updatedAt:stamp, syncStatus:'pending' } : c));
+        recordActivity('Route tarteeb', 'Customers', `${zxSeqRoute}: ${zxSeqList.length} ghar`);
+        setZxSeqOpen(false);
+        triggerToast(`${zxSeqRoute} ki tarteeb save ho gayi.`, 'success');
+      };
+
+      // Call-alert helper (battery / autostart)
+      const zxCheckBattery = () => { const w = window.__zahiCap?.ZahiWidget; if (w?.batteryStatus) w.batteryStatus().then(r => setZxBatteryFree(Boolean(r?.free))).catch(() => {}); };
+      useEffect(() => {
+        if (!zxCallHelp) return undefined;
+        zxCheckBattery();
+        let h = null; window.__zahiCap?.App?.addListener?.('resume', () => setTimeout(zxCheckBattery, 400))?.then?.(x => { h = x; });
+        return () => { try { h?.remove(); } catch (e) { /* ignore */ } };
+      }, [zxCallHelp]);
       const zxChooseLang = (code) => { setZxLang(code); try { window.zahiStorage.setItem('zahi_lang', code); } catch (e) { /* ignore */ } window.zahiI18n?.set(code); setZxLangOpen(false); };
 
       // PC keyboard: type the PIN with number keys, Backspace to erase.
@@ -9087,6 +9225,7 @@
               </div>
               {routesList.length > 0 && <div className="zm-row-chips is-scroll">
                 {['All', ...routesList].map(route => <button type="button" key={route} className={selectedCheckinRoute === route ? 'is-on is-soft' : 'is-soft'} onClick={() => setSelectedCheckinRoute(route)}>{route === 'All' ? 'Tamam routes' : route}</button>)}
+                {zxDev('routeSeq') && hasPermission('edit-records') && <button type="button" className="is-soft zx-seq-chip" onClick={zxOpenSeq}><i className="fa-solid fa-arrow-down-up-across-line"></i> Tarteeb</button>}
               </div>}
               <div className="zm-tools">
                 <div className="zm-search"><i className="fa-solid fa-magnifying-glass"></i><input value={routeSearch} onChange={e => setRouteSearch(e.target.value)} placeholder="Dhoondein — naam, phone, area…" /></div>
@@ -9424,6 +9563,7 @@
             <div className="zm-pad">
               {understood.length > 0 && <div className="zm-understood"><i className="fa-solid fa-check"></i>Samajh gaya: {understood.join(' · ')} — <b>{list.length} mile</b></div>}
               <div className="zm-row-chips is-scroll">{filters.map(([k, label, count]) => <button type="button" key={k} className={mCustFilter === k ? (k === 'due' ? 'is-on is-amber' : 'is-on') : ''} onClick={() => setMCustFilter(k)}>{label} <small>{count}</small></button>)}</div>
+              {zxDev('dupMerge') && zxDupGroups.length > 0 && hasPermission('edit-records') && <button type="button" className="zm-note is-amber" onClick={() => setZxDupOpen(true)}><i className="fa-solid fa-clone"></i>{zxDupGroups.length} number do dafa save hain — <b>jor dein</b></button>}
               {mCustFilter === 'new' && hasPermission('edit-records') && <div className="zi-bulk is-m"><button type="button" onClick={() => setBulkSel(bulkSel.length === shown.length ? [] : shown.map(c => c.id))}><i className={`fa-solid ${bulkSel.length && bulkSel.length === shown.length ? 'fa-square-check' : 'fa-square'} mr-1`}></i>Sab</button><span>{bulkSel.length} chune</span><input list="zi-mbulk-routes" value={bulkRoute} onChange={e => setBulkRoute(e.target.value)} placeholder="Route" /><datalist id="zi-mbulk-routes">{[...new Set(customers.map(c => c.area).filter(Boolean))].sort().map(r => <option key={r} value={r} />)}</datalist><button type="button" className="is-main" onClick={zxBulkRoute}>Route dein</button><button type="button" className="is-del" onClick={zxBulkDelete}><i className="fa-solid fa-trash"></i></button></div>}
               <div className="zm-sumline"><span>{list.length} customers</span><span>Udhaar <b className="is-amber">{zxRs(totalDue)}</b></span><span>Khali <b>{totalJars}</b></span></div>
               {(mCustFilter === 'due' || rules.minDue !== undefined) && zxFeat('udhaarReminder') && list.some(c => Number(c.creditBalance) > 0) && <button type="button" className="zm-btn is-wa mb-2" onClick={() => zxStartRemind(list.filter(c => Number(c.creditBalance) > 0), 'udhaar')}><i className="fa-brands fa-whatsapp mr-2"></i>In sab ko yaad-dihani ({list.filter(c => Number(c.creditBalance) > 0 && c.phone).length})</button>}
@@ -10135,6 +10275,60 @@
             </div>
           )}
 
+          {zxDevOpen && ReactDOM.createPortal(<div className="zx-sheet-bg" onClick={() => setZxDevOpen(false)}><div className="zx-sheet" onClick={e => e.stopPropagation()}>
+            <div className="zx-sheet-head"><div><small>Sirf is phone / PC par</small><b>Is phone ke features</b><span>Jo cheez is phone par nahi chahiye use band kar dein. Doosre phones par asar nahi hoga.</span></div><button type="button" onClick={() => setZxDevOpen(false)}><i className="fa-solid fa-xmark"></i></button></div>
+            <div className="zx-help">
+              {[
+                ...(zxIsNative() ? [['__call', 'fa-phone-volume', 'Call ke baad alert', 'Har call ke baad customer / naya number', zxCallOn, zxToggleCallAlert]] : []),
+                ['callOrder', 'fa-cart-plus', 'Call se order', 'Customer ki call ke baad "Order likho" button', zxDev('callOrder'), () => zxToggleDev('callOrder')],
+                ['dupMerge', 'fa-clone', 'Double customers', 'Aik number do dafa ho to batao aur jor do', zxDev('dupMerge'), () => zxToggleDev('dupMerge')],
+                ['routeSeq', 'fa-arrow-down-up-across-line', 'Route tarteeb', 'Aaj ki list mein "Tarteeb" button', zxDev('routeSeq'), () => zxToggleDev('routeSeq')],
+                ['pinLock', 'fa-lock', 'PIN lock', 'App kholte waqt PIN maange', zxPinLockOn, () => { setZxDevOpen(false); zxTogglePinLock(); }]
+              ].map(([id, icon, title, sub, on, fn]) => <button type="button" key={id} onClick={fn}><span className="zx-help-n"><i className={`fa-solid ${icon}`}></i></span><span><b>{title}</b><small>{sub}</small></span><i className={`fa-solid ${on ? 'fa-toggle-on text-teal-700' : 'fa-toggle-off text-slate-400'} text-2xl ml-auto`}></i></button>)}
+            </div>
+            <button type="button" className="zx-sheet-main" onClick={() => setZxDevOpen(false)}>Theek hai</button>
+          </div></div>, document.body)}
+          {zxQuickOrder && (() => {
+            const cust = customers.find(c => c.id === zxQuickOrder.customerId);
+            const prods = zxActiveProducts();
+            return ReactDOM.createPortal(<div className="zx-sheet-bg" onClick={() => setZxQuickOrder(null)}><div className="zx-sheet" onClick={e => e.stopPropagation()}>
+              <div className="zx-sheet-head"><div><small>Phone order · {zmDateLabel(checkinDate)}</small><b>{cust?.name || 'Customer'}</b><span>{[cust?.area, Number(cust?.creditBalance) > 0 ? `udhaar ${zxRs(cust.creditBalance)}` : '', Number(cust?.emptyGallons) > 0 ? `${cust.emptyGallons} khali` : ''].filter(Boolean).join(' · ')}</span></div><button type="button" onClick={() => setZxQuickOrder(null)}><i className="fa-solid fa-xmark"></i></button></div>
+              <div className="zx-qo-prods">{prods.map(pr => <button type="button" key={pr.id} className={zxQuickOrder.productId === pr.id ? 'is-on' : ''} onClick={() => setZxQuickOrder(q => ({ ...q, productId:pr.id }))}>{pr.name}</button>)}</div>
+              <div className="zx-qo-qty"><button type="button" onClick={() => setZxQuickOrder(q => ({ ...q, qty:Math.max(1, (Number(q.qty) || 1) - 1) }))}>−</button><input inputMode="numeric" value={zxQuickOrder.qty} onChange={e => setZxQuickOrder(q => ({ ...q, qty:e.target.value.replace(/\D/g, '').slice(0, 3) }))} /><button type="button" onClick={() => setZxQuickOrder(q => ({ ...q, qty:(Number(q.qty) || 0) + 1 }))}>+</button></div>
+              <button type="button" className="zx-sheet-main" onClick={zxSaveQuickOrder}><i className="fa-solid fa-check"></i>{zxQuickOrder.editId ? 'Order badlein' : 'Aaj ki list mein lagayein'}</button>
+              <p className="zx-sheet-note">Order aaj ki route list mein sab se upar "Settle karein" ke saath aayega.</p>
+            </div></div>, document.body);
+          })()}
+          {zxDupOpen && ReactDOM.createPortal(<div className="zx-sheet-bg" onClick={() => setZxDupOpen(false)}><div className="zx-sheet is-tall" onClick={e => e.stopPropagation()}>
+            <div className="zx-sheet-head"><div><small>Customers</small><b>Double customers</b><span>Aik number par aik se zyada customer. Jise rakhna hai us par tick lagayein.</span></div><button type="button" onClick={() => setZxDupOpen(false)}><i className="fa-solid fa-xmark"></i></button></div>
+            {zxDupGroups.length === 0 && <p className="zx-sheet-note">Koi double customer nahi raha. ✓</p>}
+            <div className="zx-sheet-body">{zxDupGroups.map(g => { const keepId = zxDupKeep[g.phone] || zxDefaultKeep(g); return <div key={g.phone} className="zx-dup">
+              <div className="zx-dup-ph"><i className="fa-solid fa-phone"></i>{g.phone}</div>
+              {g.list.map(c => <label key={c.id} className={keepId === c.id ? 'is-keep' : ''}><input type="radio" name={`dup-${g.phone}`} checked={keepId === c.id} onChange={() => setZxDupKeep(m => ({ ...m, [g.phone]:c.id }))} /><span><b>{c.name}</b><small>{[c.area || 'route nahi', Number(c.creditBalance) ? `udhaar ${zxRs(c.creditBalance)}` : '', Number(c.emptyGallons) ? `${c.emptyGallons} khali` : '', `${zxCustRecordCount(c.id)} record`].filter(Boolean).join(' · ')}</small></span>{keepId === c.id ? <em>Rakhein</em> : <em className="is-x">Jur jayega</em>}</label>)}
+              <button type="button" onClick={() => zxMergeGroup(g)}><i className="fa-solid fa-code-merge"></i>Jor dein</button>
+            </div>; })}</div>
+          </div></div>, document.body)}
+          {zxSeqOpen && ReactDOM.createPortal(<div className="zx-sheet-bg" onClick={() => setZxSeqOpen(false)}><div className="zx-sheet is-tall" onClick={e => e.stopPropagation()}>
+            <div className="zx-sheet-head"><div><small>Route ki tarteeb</small><b>{zxSeqRoute || 'Route chunein'}</b><span>Ghar usi tarteeb mein lagayein jaise gali mein chalte hain. Aaj ki list isi tarah aayegi.</span></div><button type="button" onClick={() => setZxSeqOpen(false)}><i className="fa-solid fa-xmark"></i></button></div>
+            <div className="zx-seq-routes">{routesList.map(r => <button type="button" key={r} className={zxSeqRoute === r ? 'is-on' : ''} onClick={() => { setZxSeqRoute(r); setZxSeqList(zxSeqCustomers(r).map(c => c.id)); }}>{r}</button>)}</div>
+            <div className="zx-sheet-body">{zxSeqList.map((id, i) => { const c = customers.find(x => x.id === id); if (!c) return null; return <div key={id} className="zx-seq-row">
+              <span className="zx-seq-n">{i + 1}</span><span className="zx-seq-name"><b>{c.name}</b><small>{c.address || c.phone || ''}</small></span>
+              <button type="button" aria-label="Sab se upar" onClick={() => zxSeqMove(i, 'top')} disabled={i === 0}><i className="fa-solid fa-angles-up"></i></button>
+              <button type="button" aria-label="Upar" onClick={() => zxSeqMove(i, -1)} disabled={i === 0}><i className="fa-solid fa-chevron-up"></i></button>
+              <button type="button" aria-label="Neeche" onClick={() => zxSeqMove(i, 1)} disabled={i === zxSeqList.length - 1}><i className="fa-solid fa-chevron-down"></i></button>
+            </div>; })}{!zxSeqList.length && <p className="zx-sheet-note">Is route mein koi customer nahi.</p>}</div>
+            <button type="button" className="zx-sheet-main" onClick={zxSaveSeq} disabled={!zxSeqList.length}><i className="fa-solid fa-floppy-disk"></i>Tarteeb save karein</button>
+          </div></div>, document.body)}
+          {zxCallHelp && ReactDOM.createPortal(<div className="zx-sheet-bg" onClick={() => setZxCallHelp(false)}><div className="zx-sheet" onClick={e => e.stopPropagation()}>
+            <div className="zx-sheet-head"><div><small>Call ke baad alert</small><b>Alert pakka karein</b><span>Kuch phone (Vivo, Oppo, Xiaomi) band app ko rok dete hain. Yeh 3 kaam aik dafa kar lein.</span></div><button type="button" onClick={() => setZxCallHelp(false)}><i className="fa-solid fa-xmark"></i></button></div>
+            <div className="zx-help">
+              <button type="button" onClick={() => window.__zahiCap?.ZahiWidget?.openBattery?.()}><span className="zx-help-n">{zxBatteryFree ? <i className="fa-solid fa-check"></i> : '1'}</span><span><b>Battery ki pabandi hatayein</b><small>{zxBatteryFree ? 'Ho gaya ✓' : 'Tap karein, phir "Allow" dabayein'}</small></span></button>
+              <button type="button" onClick={() => window.__zahiCap?.ZahiWidget?.openAutostart?.()}><span className="zx-help-n">2</span><span><b>Autostart on karein</b><small>Khulne wale page par Zahi Water ka switch on karein</small></span></button>
+              <div className="zx-help-tip"><span className="zx-help-n">3</span><span><b>App ko lock karein</b><small>Recent apps kholein, Zahi Water ke card par lock 🔒 lagayein ya use neeche khenchein.</small></span></div>
+            </div>
+            <p className="zx-sheet-note">Upar notification bar mein "Call alert chalu hai" nazar aayega — isi se phone app ko band nahi karta.</p>
+            <button type="button" className="zx-sheet-main" onClick={() => setZxCallHelp(false)}>Theek hai</button>
+          </div></div>, document.body)}
           {khataCustomerId && (() => {
             const c = customers.find(item => item.id === khataCustomerId);
             if (!c) return null;
@@ -10278,6 +10472,7 @@
               <div className="zx-user">
                 <div className="zx-avatar">{String(currentUser?.user || 'ZW').slice(0, 2)}</div>
                 <div className="zx-user-text"><strong>{currentUser?.user}</strong>{currentUser?.master ? <span className="is-master"><i className="fa-solid fa-crown mr-1"></i>Master Admin</span> : <span>{currentUser?.role}</span>}</div>
+                <button type="button" className="zx-logout" title="Is PC ke features" onClick={() => setZxDevOpen(true)}><i className="fa-solid fa-sliders"></i></button>
                 <button type="button" className="zx-logout" title="Dark / Roshan mode" onClick={() => zxSetTheme(zxTheme === 'dark' ? 'light' : 'dark')}><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i></button><button type="button" className="zx-logout" title="Zabaan / Language" onClick={() => setZxLangOpen(true)}><i className="fa-solid fa-language"></i></button>{!isStaffSession && <button type="button" className="zx-logout" title="Features On/Off" onClick={() => setZxFeaturesOpen(true)}><i className="fa-solid fa-toggle-on"></i></button>}<button type="button" className="zx-logout" title="Lock (PIN se khulega)" onClick={handleLock}><i className="fa-solid fa-lock"></i></button><button type="button" className="zx-logout" title="Sign out (is device se)" onClick={() => triggerConfirmModal('Sign out', 'Is PC se sign out? Agli dafa email aur password chahiye honge.', 'danger', () => zxFullSignOut())}><i className="fa-solid fa-right-from-bracket"></i></button>
               </div>
             </div>
@@ -10336,6 +10531,8 @@
                     {isCloudOnline && <div className="zm-usage"><div><span>Aaj is device ka istemaal</span><b>{usage.r.toLocaleString()} parhna · {usage.w.toLocaleString()} likhna</b></div><i><em style={{ width:`${Math.min(100, usage.r / 500)}%` }}></em></i><small>Muft hadd (poore plant ki): 50,000 parhna + 20,000 likhna roz. Sync sirf naye badlaav laati hai.</small>{!isStaffSession && <button type="button" onClick={() => { setMobileMoreOpen(false); triggerConfirmModal('Poora Sync', 'Sara data cloud se dobara milaya jayega (zyada reads lagte hain). Sirf tab karein jab koi entry na dikhe.', 'info', () => handleManualCloudSync()); }}>Poora Sync</button>}</div>}
                     <button type="button" className="zm-sheet-btn" onClick={() => { zxSetTheme(zxTheme === 'dark' ? 'light' : 'dark'); setMobileMoreOpen(false); }}><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i><span><b>{zxTheme === 'dark' ? 'Roshan mode' : 'Dark mode'}</b><small>{zxTheme === 'dark' ? 'Safaid screen par wapas' : 'Raat ko aankhon par kam zor'}</small></span><i className={`fa-solid ${zxTheme === 'dark' ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>
                     {zxIsNative() && <button type="button" className="zm-sheet-btn" onClick={zxToggleCallAlert}><i className="fa-solid fa-phone-volume"></i><span><b>Call ke baad alert</b><small>{zxCallOn ? 'On — har call ke baad customer / naya number' : 'Off — call ke baad number save karne ka option'}</small></span><i className={`fa-solid ${zxCallOn ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>}
+                    <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxDevOpen(true); }}><i className="fa-solid fa-sliders"></i><span><b>Is phone ke features</b><small>Phone se order, double customers, route tarteeb — on/off</small></span><i className="fa-solid fa-chevron-right"></i></button>
+                    {zxIsNative() && zxCallOn && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxCallHelp(true); }}><i className="fa-solid fa-battery-full"></i><span><b>Alert pakka karein</b><small>Battery aur Autostart — taake app band ho kar bhi alert aaye</small></span><i className="fa-solid fa-chevron-right"></i></button>}
                     {Boolean(currentUser && zxDevice.find(currentUser.id)?.pinHash) && <button type="button" className="zm-sheet-btn" onClick={zxTogglePinLock}><i className="fa-solid fa-lock"></i><span><b>PIN lock</b><small>{zxPinLockOn ? 'On — app kholte waqt PIN maangega' : 'Off — app seedha khulti hai'}</small></span><i className={`fa-solid ${zxPinLockOn ? 'fa-toggle-on' : 'fa-toggle-off'}`}></i></button>}
                     <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxLangOpen(true); }}><i className="fa-solid fa-language"></i><span><b>Zabaan / Language</b><small>English · Roman Urdu · اردو</small></span><i className="fa-solid fa-chevron-right"></i></button>
                     {!isStaffSession && <button type="button" className="zm-sheet-btn" onClick={() => { setMobileMoreOpen(false); setZxFeaturesOpen(true); }}><i className="fa-solid fa-toggle-on"></i><span><b>Features On / Off</b><small>Schedule, rate, package, munafa, alerts…</small></span><i className="fa-solid fa-chevron-right"></i></button>}
@@ -10555,6 +10752,7 @@
                             <span>{route === 'All' ? 'Tamam Routes' : route}</span><b>{done}/{total}</b>
                           </button>
                         ); })}
+                        {zxDev('routeSeq') && hasPermission('edit-records') && routesList.length > 0 && <button type="button" onClick={zxOpenSeq} className="zx-chip" style={{borderStyle:'dashed'}}><span><i className="fa-solid fa-arrow-down-up-across-line mr-1"></i>Tarteeb</span></button>}
                       </div>
                       <div className="flex flex-col lg:flex-row gap-3 mt-3 lg:items-center">
                         <div className="relative flex-1"><i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-sky-600"></i><input value={routeSearch} onChange={e => setRouteSearch(e.target.value)} placeholder="Customer ka naam, number ya address…" className="w-full pl-10 pr-3 py-2.5 border rounded-xl text-sm" /></div>
@@ -11500,6 +11698,7 @@
                         <div className="relative flex-1 min-w-[260px]"><i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-sky-600"></i><input type="search" value={custSearch} onChange={e => setCustSearch(e.target.value)} placeholder="Naam, mobile number, ID, route ya address se dhoondein…" className="w-full pl-10 pr-3 py-2.5 border rounded-xl text-sm" /></div>
                         <select value={areaFilter} onChange={e => setAreaFilter(e.target.value)} className="border rounded-xl px-3 py-2.5 text-sm font-bold min-w-[170px]"><option value="All">Tamam Routes</option>{[...new Set(customers.map(c => c.area).filter(Boolean))].sort().map(area => <option key={area} value={area}>{area}</option>)}</select>
                         <div className="zx-seg">{[['all','Sab'],['due','Udhaar wale'],['jars','Bottles wale'],['guarantee','Guarantee'],...(newCount ? [['new',`Naye (route nahi) ${newCount}`]] : [])].map(([key,label]) => <button type="button" key={key} onClick={() => { setCustView(key); setBulkSel([]); }} className={custView === key ? 'is-active' : ''}>{label}</button>)}</div>
+                        {zxDev('dupMerge') && zxDupGroups.length > 0 && hasPermission('edit-records') && <button type="button" onClick={() => setZxDupOpen(true)} className="bg-amber-50 border border-amber-300 text-amber-800 font-black px-4 py-2.5 rounded-xl text-sm whitespace-nowrap"><i className="fa-solid fa-clone mr-1"></i>Double {zxDupGroups.length}</button>}
                         {hasPermission('edit-records') && <button type="button" onClick={zxOpenImport} className="bg-white border border-teal-300 text-teal-800 font-black px-4 py-2.5 rounded-xl text-sm whitespace-nowrap"><i className="fa-solid fa-address-book mr-2"></i>Contacts se</button>}
                         <button type="button" onClick={() => setCustFormOpen(true)} className="bg-sky-600 text-white font-black px-5 py-2.5 rounded-xl text-sm whitespace-nowrap"><i className="fa-solid fa-user-plus mr-2"></i>Naya Customer</button>
                       </div>
